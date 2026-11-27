@@ -23,6 +23,8 @@ credentials.json
 campaigns.json
 emails.json
 sent_log.csv
+scheduler.lock
+*.tmp
 drafts/
 uploads/
 resumes/
