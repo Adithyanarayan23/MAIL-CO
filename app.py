@@ -15,7 +15,11 @@ from flask import Flask, request, jsonify, send_file
 from flask_cors import CORS
 from werkzeug.utils import secure_filename
 import pandas as pd
-from jinja2 import Template, TemplateError
+from jinja2 import TemplateError, TemplateSyntaxError, Undefined
+from jinja2.sandbox import SandboxedEnvironment, SecurityError
+import logging
+import secrets
+from urllib.parse import urlsplit
 import smtplib
 import time
 import random
@@ -197,7 +201,9 @@ BATCH_SIZE = 100
 BATCH_BREAK_SECONDS = 300
 
 # Gmail API OAuth scopes and credential file paths
-SCOPES = ['https://www.googleapis.com/auth/gmail.readonly', 'https://www.googleapis.com/auth/gmail.send', 'https://www.googleapis.com/auth/gmail.modify']
+# gmail.modify covers getProfile, messages.list/get and label changes (STARRED/UNREAD).
+# Outbound mail uses SMTP, so gmail.send is not required.
+SCOPES = ["https://www.googleapis.com/auth/gmail.modify"]
 CLIENT_SECRETS_FILE = 'client_secret.json'  # User needs to create this from Google Cloud Console
 CREDENTIALS_FILE = 'gmail_credentials.json'
 
@@ -257,6 +263,17 @@ RECIPIENT_HEADER_ALIASES = {
 # across compound read-modify-write blocks that call load_*() and save_*() internally.
 STORAGE_LOCK = threading.RLock()
 
+logger = logging.getLogger(__name__)
+
+# Shared sandboxed Jinja2 environment. Default Undefined keeps rendering identical to the
+# previous jinja2.Template behavior while blocking unsafe attribute access.
+_SANDBOXED_JINJA_ENV = SandboxedEnvironment(undefined=Undefined, autoescape=False)
+
+# Pending Gmail OAuth flows keyed by state: {code_verifier, redirect_uri, created_at}.
+OAUTH_STATE_TTL_SECONDS = 600
+_OAUTH_PENDING_STATES: dict[str, dict[str, Any]] = {}
+_OAUTH_STATE_LOCK = threading.Lock()
+
 # Singleton background scheduler lifecycle state protected by _SCHEDULER_STATE_LOCK
 _SCHEDULER_STATE_LOCK = threading.Lock()
 _SCHEDULER_THREAD = None
@@ -306,7 +323,82 @@ ALLOWED_ORIGINS = [
     "http://localhost:5173",
     "http://127.0.0.1:5173",
 ]
-CORS(app, resources={r"/api/*": {"origins": ALLOWED_ORIGINS}})
+CORS(
+    app,
+    resources={r"/api/*": {"origins": ALLOWED_ORIGINS}},
+    allow_headers=["Content-Type", "X-MailCo-Token"],
+)
+
+# Host headers accepted on /api/* (blocks DNS-rebinding attacks).
+ALLOWED_HOSTS = {"localhost", "localhost:5001", "127.0.0.1", "127.0.0.1:5001"}
+
+# Per-process CSRF token. The frontend fetches it from GET /api/session and sends it in the
+# X-MailCo-Token header on every state-changing request. The scheduler calls
+# execute_campaign_send() directly in Python, so it never needs this token.
+SESSION_CSRF_TOKEN = secrets.token_urlsafe(32)
+CSRF_HEADER_NAME = "X-MailCo-Token"
+_STATE_CHANGING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+def _origin_of(url: str | None) -> str | None:
+    """Return 'scheme://host[:port]' for url, or None when url is empty or malformed."""
+    if not url:
+        return None
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    if not parts.scheme or not parts.netloc:
+        return None
+    return f"{parts.scheme}://{parts.netloc}"
+
+
+def _request_origin_is_trusted() -> bool:
+    """Return True if Origin (preferred) or Referer's origin is in ALLOWED_ORIGINS.
+
+    Browsers omit Origin on some same-origin GETs, so Referer is used as a fallback.
+    At least one of the two headers must be present.
+    """
+    origin = request.headers.get("Origin")
+    if origin:
+        return origin in ALLOWED_ORIGINS
+    referer_origin = _origin_of(request.headers.get("Referer"))
+    return referer_origin is not None and referer_origin in ALLOWED_ORIGINS
+
+
+@app.before_request
+def _enforce_local_api_security():
+    """Validate Host, Origin/Referer and CSRF token on /api/* requests.
+
+    - OPTIONS preflights are skipped so Flask-CORS can answer them.
+    - Untrusted Host headers are rejected (DNS rebinding).
+    - State-changing methods require a trusted Origin/Referer and a valid X-MailCo-Token.
+    """
+    if not request.path.startswith("/api/"):
+        return None
+    if request.method == "OPTIONS":
+        return None
+    host = (request.host or "").lower()
+    if host not in ALLOWED_HOSTS:
+        return jsonify({"error": "Untrusted Host header"}), 403
+    if request.method not in _STATE_CHANGING_METHODS:
+        return None
+    if not _request_origin_is_trusted():
+        return jsonify({"error": "Untrusted request origin"}), 403
+    supplied = request.headers.get(CSRF_HEADER_NAME, "")
+    if not supplied or not secrets.compare_digest(supplied, SESSION_CSRF_TOKEN):
+        return jsonify({"error": "Missing or invalid CSRF token"}), 403
+    return None
+
+
+@app.route("/api/session", methods=["GET"])
+def get_session_token():
+    """Return the per-process CSRF token to trusted local frontend origins only."""
+    if not _request_origin_is_trusted():
+        return jsonify({"error": "Untrusted request origin"}), 403
+    response = jsonify({"token": SESSION_CSRF_TOKEN})
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @app.errorhandler(413)
@@ -490,6 +582,17 @@ def _clean_cell_value(val: Any) -> str:
     return str(val).strip()
 
 
+def _sanitize_header_text(val: Any) -> str:
+    """Replace CR/LF with a single space and collapse repeated whitespace.
+
+    Used on recipient fields and rendered Subject lines to prevent header injection.
+    """
+    if val is None:
+        return ""
+    no_crlf = str(val).replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    return " ".join(no_crlf.split())
+
+
 def _normalize_header(col_name: Any) -> str:
     """Normalize a spreadsheet column header by trimming, lowercasing, and collapsing inner whitespace."""
     if col_name is None:
@@ -541,7 +644,7 @@ def send_email_smtp(
     msg = MIMEMultipart()
     msg["From"] = f"{sender_name} <{sender_email}>"
     msg["To"] = receiver_email
-    msg["Subject"] = subject
+    msg["Subject"] = _sanitize_header_text(subject)
     msg.attach(MIMEText(body, "plain"))
 
     if attachment_path is not None:
@@ -1128,7 +1231,7 @@ def execute_campaign_send(
                 raw_template = f.read()
             if not raw_template or not raw_template.strip():
                 return _fail_preflight("Email template is empty", 500)
-            template = Template(raw_template)
+            template = _SANDBOXED_JINJA_ENV.from_string(raw_template)
         except (OSError, TemplateError) as exc:
             return _fail_preflight(f"Invalid or unreadable email template: {exc}", 500)
 
@@ -1221,11 +1324,11 @@ def execute_campaign_send(
             break
 
         email_addr = parsed_recipient["email"]
-        name = parsed_recipient["name"]
-        company = parsed_recipient["company"]
-        position = parsed_recipient["position"]
-        industry = parsed_recipient["industry"]
-        location = parsed_recipient["location"]
+        name = _sanitize_header_text(parsed_recipient["name"])
+        company = _sanitize_header_text(parsed_recipient["company"])
+        position = _sanitize_header_text(parsed_recipient["position"])
+        industry = _sanitize_header_text(parsed_recipient["industry"])
+        location = _sanitize_header_text(parsed_recipient["location"])
 
         # Only populate non-empty recipient keys so Jinja2 `default('...', true)` fallbacks
         # trigger cleanly without leaking email usernames into greetings or company names.
@@ -1260,7 +1363,7 @@ def execute_campaign_send(
                 subject_line = parts[0]
                 body = parts[1] if len(parts) > 1 else ""
 
-            subject = subject_line.replace("Subject:", "").strip()
+            subject = _sanitize_header_text(subject_line.replace("Subject:", ""))
 
             send_email_smtp(email_addr, subject, body, resume_path)
             newly_sent_count += 1
@@ -1759,7 +1862,7 @@ def run_scheduler_tick_once(now_utc: datetime | str | None = None) -> dict[str, 
 # RESPONSIBILITIES:
 # - Map varied column aliases (E-Mail, Employer, Role, First+Last Name, etc.) to canonical keys.
 # - Deduplicate recipients case-insensitively while backfilling missing optional metadata.
-# - Validate and parse .csv, .xlsx, and .xls uploads via POST /api/recipients/upload.
+# - Validate and parse .csv and .xlsx uploads via POST /api/recipients/upload.
 # ============================================================
 
 
@@ -1795,11 +1898,11 @@ def _normalize_recipient_entry(entry: Any) -> dict[str, str] | None:
 
         return {
             "email": email_addr,
-            "name": name_val,
-            "company": pick("company"),
-            "position": pick("position"),
-            "industry": pick("industry"),
-            "location": pick("location"),
+            "name": _sanitize_header_text(name_val),
+            "company": _sanitize_header_text(pick("company")),
+            "position": _sanitize_header_text(pick("position")),
+            "industry": _sanitize_header_text(pick("industry")),
+            "location": _sanitize_header_text(pick("location")),
         }
 
     if isinstance(entry, str):
@@ -1850,7 +1953,7 @@ def _normalize_recipients_list(raw_recipients: Any) -> list[dict[str, str]]:
 
 @app.route('/api/recipients/upload', methods=['POST'])
 def upload_recipients():
-    """Accept a CSV or Excel (.xlsx/.xls) file upload and return normalized structured recipients."""
+    """Accept a CSV or Excel (.xlsx) file upload and return normalized recipients."""
     if 'file' not in request.files:
         return jsonify({"error": "No file provided"}), 400
 
@@ -1861,7 +1964,7 @@ def upload_recipients():
     try:
         filename = secure_filename(file.filename)
         lower_name = filename.lower()
-        if not filename or not lower_name.endswith(('.csv', '.xlsx', '.xls')):
+        if not filename or not lower_name.endswith(('.csv', '.xlsx')):
             return jsonify({"error": "Unsupported file type. Use CSV or Excel files."}), 400
 
         filepath = os.path.join(UPLOAD_FOLDER, filename)
@@ -1875,7 +1978,7 @@ def upload_recipients():
         try:
             if lower_name.endswith('.csv'):
                 df = pd.read_csv(filepath)
-            elif lower_name.endswith(('.xlsx', '.xls')):
+            elif lower_name.endswith('.xlsx'):
                 df = pd.read_excel(filepath, engine='openpyxl')
             else:
                 return jsonify({"error": "Unsupported file type. Use CSV or Excel files."}), 400
@@ -1932,9 +2035,48 @@ def extract_template_subject_pattern() -> str:
             # Remove extra whitespace
             pattern = ' '.join(clean_subject.split())
             return pattern
-    except:
+    except OSError:
         pass
     return "Internship Application"
+
+
+_TEMPLATE_SAMPLE_RECIPIENT = {
+    "interest": "AI and Web Development",
+    "skills": "Python, Machine Learning, and Web Development",
+    "name": "Sample Name",
+    "Name": "Sample Name",
+    "company_name": "Sample Company",
+    "company": "Sample Company",
+    "Company": "Sample Company",
+    "position": "Sample Position",
+    "Position": "Sample Position",
+    "industry": "Sample Industry",
+    "Industry": "Sample Industry",
+    "location": "Sample Location",
+    "Location": "Sample Location",
+}
+
+
+def _validate_template_source(content: Any) -> str | None:
+    """Return an error message if content is not a valid, renderable template, else None.
+
+    Checks syntax (reporting the exact line number) and trial-renders with sample recipient
+    data, with and without a resume attached, to catch sandbox and runtime errors.
+    """
+    if not isinstance(content, str):
+        return "Template content must be a string"
+    try:
+        template = _SANDBOXED_JINJA_ENV.from_string(content)
+    except TemplateSyntaxError as exc:
+        return f"Template syntax error on line {exc.lineno}: {exc.message}"
+    for resume_attached in (True, False):
+        try:
+            template.render(**_TEMPLATE_SAMPLE_RECIPIENT, resume_attached=resume_attached)
+        except SecurityError as exc:
+            return f"Template uses a disallowed operation: {exc}"
+        except (TemplateError, TypeError, ValueError, ArithmeticError) as exc:
+            return f"Template failed to render with sample data: {exc}"
+    return None
 
 
 @app.route('/api/template', methods=['GET'])
@@ -1958,6 +2100,9 @@ def save_template():
     data = request.json or {}
     content = data.get('content', '')
     template_path = EMAIL_TEMPLATE_FILE
+    validation_error = _validate_template_source(content)
+    if validation_error:
+        return jsonify({"error": validation_error}), 400
     try:
         with open(template_path, 'w', encoding='utf-8') as f:
             f.write(content)
@@ -2223,6 +2368,42 @@ def delete_resume(filename: str):
 # ============================================================
 
 
+def _prune_expired_oauth_states(now: float) -> None:
+    """Drop pending OAuth states older than OAUTH_STATE_TTL_SECONDS (caller holds lock)."""
+    expired = [
+        key
+        for key, entry in _OAUTH_PENDING_STATES.items()
+        if now - entry.get("created_at", 0) > OAUTH_STATE_TTL_SECONDS
+    ]
+    for key in expired:
+        _OAUTH_PENDING_STATES.pop(key, None)
+
+
+def _store_oauth_state(state: str, code_verifier: str | None, redirect_uri: str) -> None:
+    """Remember a pending OAuth flow so the callback can validate state and restore PKCE."""
+    now = time.time()
+    with _OAUTH_STATE_LOCK:
+        _prune_expired_oauth_states(now)
+        _OAUTH_PENDING_STATES[state] = {
+            "code_verifier": code_verifier,
+            "redirect_uri": redirect_uri,
+            "created_at": now,
+        }
+
+
+def _consume_oauth_state(state: str | None) -> dict[str, Any] | None:
+    """Pop and return a pending OAuth entry (one-time use), or None if unknown/expired."""
+    if not state:
+        return None
+    now = time.time()
+    with _OAUTH_STATE_LOCK:
+        entry = _OAUTH_PENDING_STATES.pop(state, None)
+        _prune_expired_oauth_states(now)
+    if entry is None or now - entry.get("created_at", 0) > OAUTH_STATE_TTL_SECONDS:
+        return None
+    return entry
+
+
 @app.route('/api/gmail/auth', methods=['GET'])
 def gmail_auth():
     """Initiate Google OAuth 2.0 flow and return the consent screen authorization_url and state."""
@@ -2251,6 +2432,7 @@ def gmail_auth():
             include_granted_scopes='true',
             prompt='consent'  # Force consent screen to get refresh token
         )
+        _store_oauth_state(state, getattr(flow, "code_verifier", None), redirect_uri)
 
         return jsonify({
             "auth_url": authorization_url,
@@ -2281,10 +2463,14 @@ def gmail_callback():
         if not code:
             return jsonify({"error": "Authorization code not provided"}), 400
 
+        pending = _consume_oauth_state(state)
+        if pending is None:
+            return jsonify({"error": "Invalid or expired OAuth state"}), 400
+
         if not os.path.exists(CLIENT_SECRETS_FILE):
             return jsonify({"error": f"File not found: {CLIENT_SECRETS_FILE}"}), 400
 
-        redirect_uri = request.host_url.rstrip('/') + '/api/gmail/callback'
+        redirect_uri = pending["redirect_uri"]
 
         flow = Flow.from_client_secrets_file(
             CLIENT_SECRETS_FILE,
@@ -2292,6 +2478,9 @@ def gmail_callback():
             state=state,
             redirect_uri=redirect_uri
         )
+        # Restore the PKCE verifier generated in /api/gmail/auth before exchanging the code.
+        if pending.get("code_verifier"):
+            flow.code_verifier = pending["code_verifier"]
 
         flow.fetch_token(code=code)
         creds = flow.credentials
@@ -2330,7 +2519,7 @@ def gmail_status():
                 "connected": True,
                 "email": profile.get('emailAddress', '')
             })
-        except:
+        except (HttpError, OSError, ValueError):
             return jsonify({"connected": False})
     return jsonify({"connected": False})
 
@@ -2360,7 +2549,7 @@ def get_gmail_service() -> Any:
         try:
             creds = Credentials.from_authorized_user_file(CREDENTIALS_FILE, SCOPES)
         except Exception as e:
-            print(f"Error loading Gmail credentials file: {type(e).__name__}")
+            logger.warning("Error loading Gmail credentials file: %s", type(e).__name__)
             return None
 
     if not creds:
@@ -2373,7 +2562,7 @@ def get_gmail_service() -> Any:
                 with open(CREDENTIALS_FILE, 'w') as token_file:
                     token_file.write(creds.to_json())
             except Exception as e:
-                print(f"Error refreshing Gmail credentials: {type(e).__name__}")
+                logger.warning("Error refreshing Gmail credentials: %s", type(e).__name__)
                 return None
         else:
             return None
@@ -2382,7 +2571,7 @@ def get_gmail_service() -> Any:
         service = build('gmail', 'v1', credentials=creds)
         return service
     except Exception as e:
-        print(f"Error building Gmail service: {type(e).__name__}")
+        logger.error("Error building Gmail service: %s", type(e).__name__)
         return None
 
 
@@ -2426,7 +2615,7 @@ def sync_emails():
                 try:
                     parsed_date = email.utils.parsedate_to_datetime(date)
                     formatted_date = parsed_date.strftime('%b %d, %Y') if parsed_date else date
-                except:
+                except (TypeError, ValueError):
                     formatted_date = date
 
                 # Extract plain-text body from multipart or single-part base64url Gmail payload
@@ -2467,7 +2656,7 @@ def sync_emails():
                     new_emails.append(email_obj)
 
             except Exception as e:
-                print(f"Error processing message {msg['id']}: {e}")
+                logger.warning("Error processing message %s: %s", msg.get('id'), e)
                 continue
 
         # Merge with existing emails atomically under lock (avoid holding lock during Gmail network calls)
@@ -2793,7 +2982,11 @@ def start_campaign_scheduler(
                     try:
                         run_scheduler_tick_once()
                     except Exception as exc:
-                        print(f"[Scheduler] Unexpected tick error: {type(exc).__name__}: {exc}")
+                        logger.error(
+                            "[Scheduler] Unexpected tick error: %s: %s",
+                            type(exc).__name__,
+                            exc,
+                        )
                     stop_event.wait(effective_interval)
             finally:
                 with _SCHEDULER_STATE_LOCK:

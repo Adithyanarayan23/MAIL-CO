@@ -9,11 +9,39 @@ import {
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '/api').replace(/\/+$/, '');
 
+const CSRF_HEADER = 'X-MailCo-Token';
+const STATE_CHANGING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+let sessionTokenPromise = null;
+
+// Fetch (once) and cache the backend's per-process CSRF token. Failures reset the cache so
+// a later request can retry; the target request then proceeds and surfaces the server error.
+function ensureSessionToken(forceRefresh = false) {
+  if (forceRefresh) sessionTokenPromise = null;
+  if (!sessionTokenPromise) {
+    sessionTokenPromise = apiRequest('/session', { method: 'GET', _skipCsrf: true })
+      .then((data) => (data && typeof data === 'object' ? data.token || null : null))
+      .catch(() => null)
+      .then((token) => {
+        if (!token) sessionTokenPromise = null;
+        return token;
+      });
+  }
+  return sessionTokenPromise;
+}
+
 async function apiRequest(endpoint, options = {}) {
   const normalizedPath = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
   const url = `${API_BASE_URL}${normalizedPath}`;
+  const { _skipCsrf, _csrfRetried, ...fetchOptions } = options;
+  options = fetchOptions;
+  const method = (options.method || 'GET').toUpperCase();
+  const needsCsrf = !_skipCsrf && STATE_CHANGING_METHODS.has(method);
 
   const headers = { ...(options.headers || {}) };
+  if (needsCsrf) {
+    const token = await ensureSessionToken(Boolean(_csrfRetried));
+    if (token) headers[CSRF_HEADER] = token;
+  }
   let body = options.body;
 
   if (
@@ -53,6 +81,11 @@ async function apiRequest(endpoint, options = {}) {
         data = rawText;
       }
     }
+  }
+
+  // Backend restarts rotate the token: refresh it and retry the request once.
+  if (response.status === 403 && needsCsrf && !_csrfRetried) {
+    return apiRequest(endpoint, { ...options, _csrfRetried: true });
   }
 
   if (!response.ok) {
@@ -958,7 +991,7 @@ export function CampaignCreationPage({
               <label className="inline-block">
                 <input
                   type="file"
-                  accept=".xlsx,.xls,.csv"
+                  accept=".xlsx,.csv"
                   onChange={handleFileUpload}
                   className="hidden"
                 />
