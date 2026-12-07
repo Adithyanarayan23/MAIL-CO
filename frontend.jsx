@@ -160,14 +160,567 @@ function ProfilePage({ resume, resumeLoading, onResumeUpload, onResumeRemove }) 
   );
 }
 
+// ============================================================================
+// Campaign Scheduling, Timezone & Status Helpers
+// ============================================================================
+
+const LEGACY_TIMEZONE_ALIASES = {
+  'Asia/Calcutta': 'Asia/Kolkata',
+};
+
+const PREFERRED_TIMEZONES = [
+  'UTC',
+  'Asia/Kolkata',
+  'America/New_York',
+  'America/Chicago',
+  'America/Denver',
+  'America/Los_Angeles',
+  'Europe/London',
+  'Europe/Berlin',
+  'Europe/Paris',
+  'Asia/Dubai',
+  'Asia/Singapore',
+  'Asia/Tokyo',
+  'Australia/Sydney',
+];
+
+export function normalizeTimezoneId(tz) {
+  if (!tz || typeof tz !== 'string') return 'UTC';
+  const trimmed = tz.trim();
+  if (!trimmed) return 'UTC';
+  if (trimmed.toUpperCase() === 'UTC') return 'UTC';
+  return LEGACY_TIMEZONE_ALIASES[trimmed] || trimmed;
+}
+
+export function isValidTimezoneId(tz) {
+  if (!tz || typeof tz !== 'string') return false;
+  const normalized = normalizeTimezoneId(tz);
+  if (!normalized || normalized.startsWith('/') || normalized.includes('..') || normalized.includes('\\')) {
+    return false;
+  }
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: normalized });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function detectUserTimezone() {
+  try {
+    const raw = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const normalized = normalizeTimezoneId(raw);
+    return isValidTimezoneId(normalized) ? normalized : 'UTC';
+  } catch {
+    return 'UTC';
+  }
+}
+
+export function getAvailableTimezones(currentTz) {
+  const seen = new Set();
+  const list = [];
+  const addZone = (z) => {
+    const norm = normalizeTimezoneId(z);
+    if (norm && !seen.has(norm) && isValidTimezoneId(norm)) {
+      seen.add(norm);
+      list.push(norm);
+    }
+  };
+
+  if (currentTz) addZone(currentTz);
+  addZone(detectUserTimezone());
+  PREFERRED_TIMEZONES.forEach(addZone);
+
+  if (typeof Intl !== 'undefined' && typeof Intl.supportedValuesOf === 'function') {
+    try {
+      Intl.supportedValuesOf('timeZone').forEach(addZone);
+    } catch {
+      // Ignore environments without supportedValuesOf('timeZone')
+    }
+  }
+
+  return list;
+}
+
+function getWallPartsInTimezone(epochMs, timeZone) {
+  const formatter = new Intl.DateTimeFormat('en-CA', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  });
+
+  const partsMap = {};
+  formatter.formatToParts(new Date(epochMs)).forEach((part) => {
+    if (part.type !== 'literal') {
+      partsMap[part.type] = Number(part.value);
+    }
+  });
+
+  const hour = partsMap.hour === 24 ? 0 : partsMap.hour;
+  return {
+    year: partsMap.year,
+    month: partsMap.month,
+    day: partsMap.day,
+    hour,
+    minute: partsMap.minute,
+    second: partsMap.second,
+    asUtcMs: Date.UTC(
+      partsMap.year,
+      partsMap.month - 1,
+      partsMap.day,
+      hour,
+      partsMap.minute,
+      partsMap.second
+    ),
+  };
+}
+
+function pad2(num) {
+  return String(num).padStart(2, '0');
+}
+
+export function getDefaultScheduleInputs(timeZone, nowMs = Date.now()) {
+  const safeTz = isValidTimezoneId(timeZone) ? normalizeTimezoneId(timeZone) : 'UTC';
+  // Default to 1 hour ahead, rounded up to the next 15-minute mark
+  const futureMs = nowMs + 60 * 60 * 1000;
+  const roundedMs = Math.ceil(futureMs / (15 * 60 * 1000)) * (15 * 60 * 1000);
+  const parts = getWallPartsInTimezone(roundedMs, safeTz);
+  return {
+    date: `${parts.year}-${pad2(parts.month)}-${pad2(parts.day)}`,
+    time: `${pad2(parts.hour)}:${pad2(parts.minute)}`,
+  };
+}
+
+export function resolveScheduledDateTime(dateStr, timeStr, timeZone, nowMs = Date.now()) {
+  if (!dateStr || typeof dateStr !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr.trim())) {
+    return { valid: false, error: 'Please select a valid date (YYYY-MM-DD).' };
+  }
+  if (!timeStr || typeof timeStr !== 'string' || !/^\d{2}:\d{2}(:\d{2})?$/.test(timeStr.trim())) {
+    return { valid: false, error: 'Please select a valid time (HH:MM).' };
+  }
+
+  const normalizedTz = normalizeTimezoneId(timeZone);
+  if (!isValidTimezoneId(normalizedTz)) {
+    return { valid: false, error: 'Please select a valid timezone.' };
+  }
+
+  const [year, month, day] = dateStr.trim().split('-').map(Number);
+  const timeParts = timeStr.trim().split(':').map(Number);
+  const hour = timeParts[0];
+  const minute = timeParts[1];
+  const second = timeParts[2] || 0;
+
+  if (
+    month < 1 || month > 12 ||
+    day < 1 || day > 31 ||
+    hour < 0 || hour > 23 ||
+    minute < 0 || minute > 59 ||
+    second < 0 || second > 59
+  ) {
+    return { valid: false, error: 'Selected date or time values are out of range.' };
+  }
+
+  // Verify calendar date validity (e.g., reject Feb 30 / Feb 31)
+  const calendarCheck = new Date(Date.UTC(year, month - 1, day));
+  if (
+    calendarCheck.getUTCFullYear() !== year ||
+    calendarCheck.getUTCMonth() !== month - 1 ||
+    calendarCheck.getUTCDate() !== day
+  ) {
+    return { valid: false, error: 'Selected calendar date is invalid.' };
+  }
+
+  const targetWallAsUtcMs = Date.UTC(year, month - 1, day, hour, minute, second);
+
+  // Two-pass timezone offset resolution to accurately handle DST boundaries
+  const offsetPass1 = getWallPartsInTimezone(targetWallAsUtcMs, normalizedTz).asUtcMs - targetWallAsUtcMs;
+  const candidateUtcMs = targetWallAsUtcMs - offsetPass1;
+  const offsetPass2 = getWallPartsInTimezone(candidateUtcMs, normalizedTz).asUtcMs - candidateUtcMs;
+  const resolvedUtcMs = targetWallAsUtcMs - offsetPass2;
+
+  const roundTrip = getWallPartsInTimezone(resolvedUtcMs, normalizedTz);
+  if (
+    roundTrip.year !== year ||
+    roundTrip.month !== month ||
+    roundTrip.day !== day ||
+    roundTrip.hour !== hour ||
+    roundTrip.minute !== minute
+  ) {
+    return {
+      valid: false,
+      error: 'Selected local time falls in a daylight-saving transition gap. Please pick another time.',
+    };
+  }
+
+  if (resolvedUtcMs <= nowMs) {
+    return { valid: false, error: 'Scheduled date and time must be in the future.' };
+  }
+
+  const offsetMinutes = Math.round((roundTrip.asUtcMs - resolvedUtcMs) / 60000);
+  let offsetSuffix = 'Z';
+  if (normalizedTz !== 'UTC' || offsetMinutes !== 0) {
+    const sign = offsetMinutes >= 0 ? '+' : '-';
+    const absMins = Math.abs(offsetMinutes);
+    const offH = pad2(Math.floor(absMins / 60));
+    const offM = pad2(absMins % 60);
+    offsetSuffix = `${sign}${offH}:${offM}`;
+  }
+
+  const scheduledAt = `${year}-${pad2(month)}-${pad2(day)}T${pad2(hour)}:${pad2(minute)}:${pad2(second)}${offsetSuffix}`;
+  const utcIso = new Date(resolvedUtcMs).toISOString().replace('.000Z', 'Z');
+
+  const dateFormatter = new Intl.DateTimeFormat('en-US', {
+    timeZone: normalizedTz,
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  });
+  const timeFormatter = new Intl.DateTimeFormat('en-US', {
+    timeZone: normalizedTz,
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+  });
+
+  const resolvedDateObj = new Date(resolvedUtcMs);
+  return {
+    valid: true,
+    scheduledAt,
+    scheduledTimezone: normalizedTz,
+    utcIso,
+    utcMs: resolvedUtcMs,
+    dateLabel: dateFormatter.format(resolvedDateObj),
+    timeLabel: timeFormatter.format(resolvedDateObj),
+  };
+}
+
+export function formatCampaignSchedule(scheduledAt, scheduledTimezone) {
+  if (!scheduledAt) return null;
+  const parsed = new Date(scheduledAt);
+  if (Number.isNaN(parsed.getTime())) {
+    return {
+      dateLabel: String(scheduledAt),
+      timeLabel: '',
+      timezoneLabel: scheduledTimezone || 'UTC',
+      utcIso: String(scheduledAt),
+    };
+  }
+
+  const displayTz = isValidTimezoneId(scheduledTimezone)
+    ? normalizeTimezoneId(scheduledTimezone)
+    : 'UTC';
+
+  const dateLabel = new Intl.DateTimeFormat('en-US', {
+    timeZone: displayTz,
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  }).format(parsed);
+
+  const timeLabel = new Intl.DateTimeFormat('en-US', {
+    timeZone: displayTz,
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+  }).format(parsed);
+
+  return {
+    dateLabel,
+    timeLabel,
+    timezoneLabel: scheduledTimezone || displayTz,
+    utcIso: parsed.toISOString().replace('.000Z', 'Z'),
+  };
+}
+
+export function getCampaignStatusMeta(campaign) {
+  const rawStatus = (campaign?.status || 'draft').toLowerCase();
+  if (rawStatus === 'scheduled') {
+    return { label: 'Scheduled', badgeClass: 'bg-indigo-100 text-indigo-800' };
+  }
+  if (rawStatus === 'sending' || rawStatus === 'active') {
+    if (campaign?.cancelRequested) {
+      return { label: 'Sending (Stopping...)', badgeClass: 'bg-amber-100 text-amber-800' };
+    }
+    return { label: 'Sending', badgeClass: 'bg-blue-100 text-blue-700' };
+  }
+  if (rawStatus === 'completed') {
+    if (campaign?.partialFailure) {
+      return { label: 'Completed (Partial)', badgeClass: 'bg-amber-100 text-amber-800' };
+    }
+    return { label: 'Completed', badgeClass: 'bg-green-100 text-green-700' };
+  }
+  if (rawStatus === 'failed') {
+    return { label: 'Failed', badgeClass: 'bg-red-100 text-red-700' };
+  }
+  if (rawStatus === 'cancelled') {
+    return { label: 'Cancelled', badgeClass: 'bg-gray-200 text-gray-700' };
+  }
+  return { label: 'Draft', badgeClass: 'bg-gray-100 text-gray-700' };
+}
+
+export function getRecipientDeliveryMeta(deliveryRecord, campaignStatus) {
+  const deliveryStatus = (deliveryRecord?.status || '').toLowerCase();
+  if (deliveryStatus === 'sent') {
+    return { status: 'sent', label: 'Sent', badgeClass: 'bg-green-100 text-green-700' };
+  }
+  if (deliveryStatus === 'failed') {
+    return { status: 'failed', label: 'Failed', badgeClass: 'bg-red-100 text-red-700' };
+  }
+  const normalizedCampaignStatus = (campaignStatus || 'draft').toLowerCase();
+  if (normalizedCampaignStatus === 'failed') {
+    return { status: 'not_sent', label: 'Not Sent', badgeClass: 'bg-gray-200 text-gray-700' };
+  }
+  if (normalizedCampaignStatus === 'cancelled') {
+    return { status: 'cancelled', label: 'Not Sent (Cancelled)', badgeClass: 'bg-gray-200 text-gray-700' };
+  }
+  return { status: 'pending', label: 'Pending', badgeClass: 'bg-gray-100 text-gray-600' };
+}
+
+export function buildCampaignSnapshotMap(campaigns) {
+  const snap = new Map();
+  if (!Array.isArray(campaigns)) return snap;
+  campaigns.forEach((c) => {
+    if (c && c.id !== undefined && c.id !== null) {
+      snap.set(c.id, {
+        status: (c.status || 'draft').toLowerCase(),
+        sentCount: Number(c.stats?.sent ?? 0),
+      });
+    }
+  });
+  return snap;
+}
+
+export function shouldRefreshEmailsOnCampaignUpdate(prevSnapshotMap, nextCampaigns) {
+  if (!(prevSnapshotMap instanceof Map) || !Array.isArray(nextCampaigns)) {
+    return false;
+  }
+  for (const c of nextCampaigns) {
+    if (!c || c.id === undefined || c.id === null) continue;
+    const nextStatus = (c.status || 'draft').toLowerCase();
+    const nextSent = Number(c.stats?.sent ?? 0);
+    const prev = prevSnapshotMap.get(c.id);
+    if (!prev) {
+      if (nextStatus === 'completed' || nextSent > 0) {
+        return true;
+      }
+      continue;
+    }
+    const wasActive = prev.status === 'scheduled' || prev.status === 'sending';
+    if (wasActive && nextStatus === 'completed') {
+      return true;
+    }
+    if (nextSent > prev.sentCount) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function createCampaignRefreshController({
+  fetchCampaigns,
+  onApply,
+  onLoadingChange = () => {},
+  onError = () => {},
+  isMounted = () => true,
+}) {
+  let epoch = 0;
+  let activeRunnerPromise = null;
+  let queuedRequest = null;
+
+  const invalidate = () => {
+    epoch += 1;
+    return epoch;
+  };
+
+  const runLoop = async (initialSilent) => {
+    let currentSilent = initialSilent;
+    let loadingActive = false;
+
+    try {
+      while (isMounted()) {
+        if (!currentSilent && !loadingActive) {
+          loadingActive = true;
+          onLoadingChange(true);
+        }
+
+        const requestEpoch = epoch;
+        try {
+          const data = await fetchCampaigns();
+          if (!isMounted()) {
+            break;
+          }
+          if (requestEpoch === epoch && Array.isArray(data)) {
+            onApply(data);
+          }
+        } catch (err) {
+          if (isMounted()) {
+            onError(err);
+          }
+        }
+
+        if (!queuedRequest || !isMounted()) {
+          break;
+        }
+
+        const nextReq = queuedRequest;
+        queuedRequest = null;
+        if (currentSilent && !nextReq.silent && !loadingActive) {
+          loadingActive = true;
+          onLoadingChange(true);
+        }
+        currentSilent = nextReq.silent;
+      }
+    } finally {
+      activeRunnerPromise = null;
+      queuedRequest = null;
+      if (loadingActive && isMounted()) {
+        onLoadingChange(false);
+      }
+    }
+  };
+
+  const refresh = ({ silent = false, force = false } = {}) => {
+    if (!isMounted()) {
+      return Promise.resolve();
+    }
+
+    if (activeRunnerPromise) {
+      if (force) {
+        queuedRequest = {
+          silent: queuedRequest ? Boolean(queuedRequest.silent && silent) : Boolean(silent),
+        };
+      }
+      return activeRunnerPromise;
+    }
+
+    activeRunnerPromise = runLoop(Boolean(silent));
+    return activeRunnerPromise;
+  };
+
+  return {
+    refresh,
+    invalidate,
+    isInFlight: () => activeRunnerPromise !== null,
+  };
+}
+
+export async function executeCancelCampaignAction({
+  campaign,
+  currentActionType,
+  confirmFn,
+  requestFn,
+  invalidateRefresh,
+  applyCampaignUpdate,
+  setAction,
+  setNotice,
+  refreshCampaigns,
+}) {
+  if (!campaign || campaign.id === undefined || currentActionType) {
+    return { executed: false };
+  }
+
+  const isSending = campaign.status === 'sending';
+  const confirmPrompt = isSending
+    ? `"${campaign.name}" is currently sending. Request cancellation? Already-sent emails cannot be recalled, and sending will stop before the next recipient.`
+    : `Are you sure you want to cancel the scheduled campaign "${campaign.name}"? No emails will be sent.`;
+
+  if (!confirmFn(confirmPrompt)) {
+    return { executed: false, declined: true };
+  }
+
+  setAction({ id: campaign.id, type: 'cancelling' });
+  setNotice(null);
+
+  try {
+    const result = await requestFn(`/campaigns/${campaign.id}/cancel`, {
+      method: 'POST',
+    });
+
+    invalidateRefresh();
+
+    if (result && result.campaign) {
+      applyCampaignUpdate(result.campaign);
+    }
+
+    if (result && result.cancelRequested) {
+      setNotice({
+        type: 'info',
+        message:
+          result.message ||
+          'Cancellation requested; campaign will stop before sending the next recipient.',
+      });
+    } else {
+      setNotice({
+        type: 'success',
+        message: `Campaign "${campaign.name}" has been cancelled.`,
+      });
+    }
+
+    await refreshCampaigns({ silent: true, force: true });
+    return { executed: true, result };
+  } catch (error) {
+    invalidateRefresh();
+    let errMsg = (error && error.message) || 'Failed to cancel campaign.';
+    if (error && error.status === 404) {
+      errMsg = error.message || 'Campaign not found (it may have already been deleted).';
+    } else if (error && error.status === 409) {
+      errMsg = error.message || 'Campaign can no longer be cancelled because its status changed.';
+    }
+    setNotice({ type: 'error', message: errMsg });
+    await refreshCampaigns({ silent: true, force: true });
+    return { executed: true, error };
+  } finally {
+    setAction({ id: null, type: null });
+  }
+}
+
 // Campaign Creation Page
-function CampaignCreationPage({ onCreateCampaign, onCancel, resume }) {
+export function CampaignCreationPage({
+  onCreateCampaign,
+  onCancel,
+  resume,
+  isSubmitting = false,
+  initialDeliveryMode = 'draft',
+  initialScheduleDate,
+  initialScheduleTime,
+  initialScheduledTimezone,
+}) {
   const [campaignName, setCampaignName] = useState('');
   const [recipients, setRecipients] = useState('');
   const [recipientRecords, setRecipientRecords] = useState({});
   const [attachResume, setAttachResume] = useState(false);
   const [uploadedFile, setUploadedFile] = useState(null);
   const [uploading, setUploading] = useState(false);
+
+  // Delivery & scheduling state
+  const [deliveryMode, setDeliveryMode] = useState(initialDeliveryMode); // 'draft' | 'now' | 'schedule'
+  const initialTimezone = React.useMemo(
+    () => (
+      initialScheduledTimezone && isValidTimezoneId(initialScheduledTimezone)
+        ? normalizeTimezoneId(initialScheduledTimezone)
+        : detectUserTimezone()
+    ),
+    [initialScheduledTimezone]
+  );
+  const initialScheduleDefaults = React.useMemo(
+    () => getDefaultScheduleInputs(initialTimezone),
+    [initialTimezone]
+  );
+  const [scheduledTimezone, setScheduledTimezone] = useState(initialTimezone);
+  const [scheduleDate, setScheduleDate] = useState(initialScheduleDate ?? initialScheduleDefaults.date);
+  const [scheduleTime, setScheduleTime] = useState(initialScheduleTime ?? initialScheduleDefaults.time);
+  const [formError, setFormError] = useState('');
+
+  const timezoneOptions = React.useMemo(
+    () => getAvailableTimezones(scheduledTimezone),
+    [scheduledTimezone]
+  );
 
   const getUniqueRecipientEmails = (text) => {
     const seen = new Set();
@@ -264,7 +817,38 @@ function CampaignCreationPage({ onCreateCampaign, onCancel, resume }) {
 
   const uniqueEmails = getUniqueRecipientEmails(recipients);
 
-  const handleCreate = () => {
+  const schedulePreview =
+    deliveryMode === 'schedule'
+      ? resolveScheduledDateTime(scheduleDate, scheduleTime, scheduledTimezone)
+      : null;
+
+  const todayMinDate = React.useMemo(() => {
+    const parts = getWallPartsInTimezone(Date.now(), scheduledTimezone);
+    return `${parts.year}-${pad2(parts.month)}-${pad2(parts.day)}`;
+  }, [scheduledTimezone]);
+
+  const handleSelectDeliveryMode = (nextMode) => {
+    setFormError('');
+    if (nextMode === 'schedule' && (!scheduleDate || !scheduleTime)) {
+      const defaults = getDefaultScheduleInputs(scheduledTimezone);
+      setScheduleDate(defaults.date);
+      setScheduleTime(defaults.time);
+    }
+    setDeliveryMode(nextMode);
+  };
+
+  const handleCreate = async () => {
+    setFormError('');
+    const trimmedName = campaignName.trim();
+    if (!trimmedName) {
+      setFormError('Campaign name is required.');
+      return;
+    }
+    if (uniqueEmails.length === 0) {
+      setFormError('At least one valid recipient email is required.');
+      return;
+    }
+
     const structuredRecipients = uniqueEmails.map((emailLine) => {
       const key = emailLine.toLowerCase();
       const stored = recipientRecords[key];
@@ -278,12 +862,60 @@ function CampaignCreationPage({ onCreateCampaign, onCancel, resume }) {
       };
     });
 
-    onCreateCampaign({
-      name: campaignName,
+    const payload = {
+      name: trimmedName,
       recipients: structuredRecipients,
       attachResume,
-    });
+    };
+
+    if (deliveryMode === 'schedule') {
+      const freshValidation = resolveScheduledDateTime(
+        scheduleDate,
+        scheduleTime,
+        scheduledTimezone,
+        Date.now()
+      );
+      if (!freshValidation.valid) {
+        setFormError(freshValidation.error);
+        return;
+      }
+      payload.scheduledAt = freshValidation.scheduledAt;
+      payload.scheduledTimezone = freshValidation.scheduledTimezone;
+    } else if (deliveryMode === 'now') {
+      if (attachResume && !resume) {
+        setFormError(
+          'Attach Resume is enabled, but no PDF resume is currently uploaded. Please upload a PDF in Profile & Resume or uncheck Attach Resume.'
+        );
+        return;
+      }
+      payload.sendImmediately = true;
+    }
+
+    try {
+      await onCreateCampaign(payload);
+    } catch (err) {
+      setFormError(err?.message || 'Failed to create campaign.');
+    }
   };
+
+  const isSubmitDisabled =
+    isSubmitting ||
+    uploading ||
+    !campaignName.trim() ||
+    uniqueEmails.length === 0 ||
+    (deliveryMode === 'schedule' && (!schedulePreview || !schedulePreview.valid));
+
+  const primaryButtonLabel = isSubmitting
+    ? deliveryMode === 'schedule'
+      ? 'Scheduling...'
+      : deliveryMode === 'now'
+        ? 'Sending...'
+        : 'Creating...'
+    : deliveryMode === 'schedule'
+      ? 'Schedule Campaign'
+      : deliveryMode === 'now'
+        ? 'Send Now'
+        : 'Create Draft';
 
   return (
     <div className="flex-1 overflow-y-auto p-8">
@@ -291,6 +923,13 @@ function CampaignCreationPage({ onCreateCampaign, onCancel, resume }) {
         <h1 className="text-3xl font-normal text-gray-900 mb-8">Create New Campaign</h1>
 
         <div className="bg-white border border-gray-200 rounded-lg p-6 space-y-6">
+          {formError && (
+            <div className="bg-red-50 border border-red-200 rounded-lg p-4 text-sm text-red-700 flex items-start gap-3">
+              <AlertCircle className="w-5 h-5 text-red-600 flex-shrink-0 mt-0.5" />
+              <span>{formError}</span>
+            </div>
+          )}
+
           {/* Campaign Name */}
           <div>
             <label className="block text-sm font-medium text-gray-700 mb-2">
@@ -299,7 +938,10 @@ function CampaignCreationPage({ onCreateCampaign, onCancel, resume }) {
             <input
               type="text"
               value={campaignName}
-              onChange={(e) => setCampaignName(e.target.value)}
+              onChange={(e) => {
+                setCampaignName(e.target.value);
+                if (formError) setFormError('');
+              }}
               placeholder="e.g., Summer 2025 Internship Outreach"
               className="w-full border border-gray-300 rounded px-3 py-2 outline-none focus:ring-2 focus:ring-blue-500"
             />
@@ -340,7 +982,10 @@ function CampaignCreationPage({ onCreateCampaign, onCancel, resume }) {
             </label>
             <textarea
               value={recipients}
-              onChange={(e) => setRecipients(e.target.value)}
+              onChange={(e) => {
+                setRecipients(e.target.value);
+                if (formError) setFormError('');
+              }}
               placeholder="john@google.com&#10;sarah@microsoft.com"
               className="w-full h-32 border border-gray-300 rounded px-3 py-2 outline-none focus:ring-2 focus:ring-blue-500 font-mono text-sm"
             />
@@ -355,7 +1000,10 @@ function CampaignCreationPage({ onCreateCampaign, onCancel, resume }) {
               <input
                 type="checkbox"
                 checked={attachResume}
-                onChange={(e) => setAttachResume(e.target.checked)}
+                onChange={(e) => {
+                  setAttachResume(e.target.checked);
+                  if (formError) setFormError('');
+                }}
                 className="mt-1"
               />
               <div>
@@ -373,18 +1021,191 @@ function CampaignCreationPage({ onCreateCampaign, onCancel, resume }) {
             </div>
           </div>
 
+          {/* Delivery Option: Save as Draft / Send Now / Schedule for Later */}
+          <div className="border border-gray-200 rounded-lg p-4 space-y-4">
+            <div>
+              <label className="block text-sm font-medium text-gray-900 mb-2">
+                Delivery Option
+              </label>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <button
+                  type="button"
+                  onClick={() => handleSelectDeliveryMode('draft')}
+                  className={`p-3 rounded-lg border text-left transition-colors ${
+                    deliveryMode === 'draft'
+                      ? 'border-blue-600 bg-blue-50 text-blue-900'
+                      : 'border-gray-200 hover:bg-gray-50 text-gray-700'
+                  }`}
+                >
+                  <div className="flex items-center gap-2 font-medium text-sm">
+                    <FileText className="w-4 h-4 text-blue-600" />
+                    Save as Draft
+                  </div>
+                  <p className="text-xs text-gray-500 mt-1">
+                    Save now and trigger sending manually later.
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleSelectDeliveryMode('now')}
+                  className={`p-3 rounded-lg border text-left transition-colors ${
+                    deliveryMode === 'now'
+                      ? 'border-green-600 bg-green-50 text-green-900'
+                      : 'border-gray-200 hover:bg-gray-50 text-gray-700'
+                  }`}
+                >
+                  <div className="flex items-center gap-2 font-medium text-sm">
+                    <Send className="w-4 h-4 text-green-600" />
+                    Send Now
+                  </div>
+                  <p className="text-xs text-gray-500 mt-1">
+                    Create and start sending emails immediately.
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleSelectDeliveryMode('schedule')}
+                  className={`p-3 rounded-lg border text-left transition-colors ${
+                    deliveryMode === 'schedule'
+                      ? 'border-indigo-600 bg-indigo-50 text-indigo-900'
+                      : 'border-gray-200 hover:bg-gray-50 text-gray-700'
+                  }`}
+                >
+                  <div className="flex items-center gap-2 font-medium text-sm">
+                    <Clock className="w-4 h-4 text-indigo-600" />
+                    Schedule for Later
+                  </div>
+                  <p className="text-xs text-gray-500 mt-1">
+                    Backend sends automatically at your chosen time.
+                  </p>
+                </button>
+              </div>
+            </div>
+
+            {deliveryMode === 'schedule' && (
+              <div className="pt-2 border-t border-gray-200 space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  <div>
+                    <label className="block text-sm font-medium text-gray-700 mb-1">
+                      Scheduled Date
+                    </label>
+                    <input
+                      type="date"
+                      value={scheduleDate}
+                      min={todayMinDate}
+                      onChange={(e) => {
+                        setScheduleDate(e.target.value);
+                        if (formError) setFormError('');
+                      }}
+                      className="w-full border border-gray-300 rounded px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-indigo-500"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-sm font-medium text-gray-700 mb-1">
+                      Scheduled Time
+                    </label>
+                    <input
+                      type="time"
+                      value={scheduleTime}
+                      onChange={(e) => {
+                        setScheduleTime(e.target.value);
+                        if (formError) setFormError('');
+                      }}
+                      className="w-full border border-gray-300 rounded px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-indigo-500"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-sm font-medium text-gray-700 mb-1">
+                      Timezone
+                    </label>
+                    <select
+                      value={scheduledTimezone}
+                      onChange={(e) => {
+                        setScheduledTimezone(e.target.value);
+                        if (formError) setFormError('');
+                      }}
+                      className="w-full border border-gray-300 rounded px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-indigo-500 bg-white"
+                    >
+                      {timezoneOptions.map((tz) => (
+                        <option key={tz} value={tz}>
+                          {tz}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                {schedulePreview && !schedulePreview.valid ? (
+                  <div className="bg-amber-50 border border-amber-200 rounded p-3 text-sm text-amber-800 flex items-center gap-2">
+                    <AlertCircle className="w-4 h-4 flex-shrink-0 text-amber-600" />
+                    <span>{schedulePreview.error}</span>
+                  </div>
+                ) : schedulePreview && schedulePreview.valid ? (
+                  <div className="bg-indigo-50 border border-indigo-200 rounded-lg p-4 text-sm text-indigo-950 space-y-2">
+                    <p className="font-semibold text-indigo-900 flex items-center gap-2">
+                      <Clock className="w-4 h-4 text-indigo-600" />
+                      Review Before Scheduling
+                    </p>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-y-1 gap-x-6 text-sm">
+                      <p>
+                        <span className="text-indigo-700">Campaign:</span>{' '}
+                        <span className="font-medium">{campaignName.trim() || 'Untitled campaign'}</span>
+                      </p>
+                      <p>
+                        <span className="text-indigo-700">Recipients:</span>{' '}
+                        <span className="font-medium">{uniqueEmails.length}</span>
+                      </p>
+                      <p>
+                        <span className="text-indigo-700">Scheduled Send:</span>{' '}
+                        <span className="font-medium">
+                          {schedulePreview.dateLabel} at {schedulePreview.timeLabel}
+                        </span>
+                      </p>
+                      <p>
+                        <span className="text-indigo-700">Timezone:</span>{' '}
+                        <span className="font-medium">{schedulePreview.scheduledTimezone}</span>{' '}
+                        <span className="text-xs text-indigo-600">({schedulePreview.utcIso})</span>
+                      </p>
+                      <p className="sm:col-span-2">
+                        <span className="text-indigo-700">Resume Attachment:</span>{' '}
+                        <span className="font-medium">
+                          {attachResume
+                            ? resume
+                              ? `Enabled (${resume.name})`
+                              : 'Enabled (upload PDF before scheduled time)'
+                            : 'Not attached'}
+                        </span>
+                      </p>
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            )}
+          </div>
+
           {/* Action Buttons */}
           <div className="flex gap-3 pt-4">
             <button
               onClick={handleCreate}
-              disabled={!campaignName.trim() || uniqueEmails.length === 0}
-              className="bg-blue-600 hover:bg-blue-700 disabled:bg-gray-300 text-white px-6 py-2 rounded font-medium"
+              disabled={isSubmitDisabled}
+              className={`${
+                deliveryMode === 'now'
+                  ? 'bg-green-600 hover:bg-green-700'
+                  : deliveryMode === 'schedule'
+                    ? 'bg-indigo-600 hover:bg-indigo-700'
+                    : 'bg-blue-600 hover:bg-blue-700'
+              } disabled:bg-gray-300 text-white px-6 py-2 rounded font-medium`}
             >
-              Create Campaign
+              {primaryButtonLabel}
             </button>
             <button
               onClick={onCancel}
-              className="border border-gray-300 hover:bg-gray-50 px-6 py-2 rounded"
+              disabled={isSubmitting}
+              className="border border-gray-300 hover:bg-gray-50 disabled:opacity-50 px-6 py-2 rounded"
             >
               Cancel
             </button>
@@ -395,15 +1216,55 @@ function CampaignCreationPage({ onCreateCampaign, onCancel, resume }) {
   );
 }
 
+function CampaignNoticeBanner({ notice, onDismiss }) {
+  if (!notice || !notice.message) return null;
+  const styles =
+    notice.type === 'error'
+      ? 'bg-red-50 border-red-200 text-red-800'
+      : notice.type === 'info'
+        ? 'bg-blue-50 border-blue-200 text-blue-800'
+        : 'bg-green-50 border-green-200 text-green-800';
+
+  return (
+    <div className={`border rounded-lg p-4 mb-6 flex items-start justify-between gap-3 text-sm ${styles}`}>
+      <div className="flex items-start gap-2">
+        {notice.type === 'error' ? (
+          <AlertCircle className="w-5 h-5 text-red-600 flex-shrink-0 mt-0.5" />
+        ) : notice.type === 'info' ? (
+          <Clock className="w-5 h-5 text-blue-600 flex-shrink-0 mt-0.5" />
+        ) : (
+          <Check className="w-5 h-5 text-green-600 flex-shrink-0 mt-0.5" />
+        )}
+        <span>{notice.message}</span>
+      </div>
+      {onDismiss && (
+        <button
+          type="button"
+          onClick={onDismiss}
+          className="text-gray-500 hover:text-gray-700"
+          title="Dismiss"
+        >
+          <X className="w-4 h-4" />
+        </button>
+      )}
+    </div>
+  );
+}
+
 // Campaigns List Page
-function CampaignsPage({
+export function CampaignsPage({
   campaigns,
   campaignsLoading,
   resume,
+  campaignNotice,
+  onDismissNotice,
+  actionCampaignId,
+  actionType,
   onRefresh,
   onNewCampaign,
   onSelectCampaign,
   onSendCampaign,
+  onCancelCampaign,
 }) {
   return (
     <div className="flex-1 overflow-y-auto p-8">
@@ -412,7 +1273,7 @@ function CampaignsPage({
           <h1 className="text-3xl font-normal text-gray-900">Campaigns</h1>
           <div className="flex gap-2">
             <button
-              onClick={onRefresh}
+              onClick={() => onRefresh({ force: true })}
               className="border border-gray-300 hover:bg-gray-50 px-4 py-2 rounded flex items-center gap-2"
             >
               <RefreshCw className="w-5 h-5" />
@@ -427,6 +1288,8 @@ function CampaignsPage({
             </button>
           </div>
         </div>
+
+        <CampaignNoticeBanner notice={campaignNotice} onDismiss={onDismissNotice} />
 
         {campaignsLoading ? (
           <div className="bg-white border border-gray-200 rounded-lg p-12 text-center">
@@ -447,83 +1310,450 @@ function CampaignsPage({
           </div>
         ) : (
           <div className="space-y-4">
-            {campaigns.map(campaign => (
-              <div
-                key={campaign.id}
-                className="bg-white border border-gray-200 rounded-lg p-6 hover:shadow-md transition-shadow cursor-pointer"
-                onClick={() => onSelectCampaign(campaign)}
-              >
-                <div className="flex items-start justify-between mb-4">
-                  <div>
-                    <h3 className="text-lg font-medium text-gray-900">{campaign.name}</h3>
-                    <p className="text-sm text-gray-500">
-                      Created {new Date(campaign.createdAt).toLocaleDateString()}
-                    </p>
-                  </div>
-                  <span className={`px-3 py-1 rounded-full text-sm ${campaign.status === 'draft' ? 'bg-gray-100 text-gray-700' :
-                    campaign.status === 'active' ? 'bg-blue-100 text-blue-700' :
-                      'bg-green-100 text-green-700'
-                    }`}>
-                    {campaign.status}
-                  </span>
-                </div>
+            {campaigns.map(campaign => {
+              const statusMeta = getCampaignStatusMeta(campaign);
+              const scheduleInfo = formatCampaignSchedule(
+                campaign.scheduledAt,
+                campaign.scheduledTimezone
+              );
+              const stats = campaign.stats || {};
+              const totalCount = stats.total ?? (campaign.recipients ? campaign.recipients.length : 0);
+              const sentCount = stats.sent ?? 0;
+              const failedCount = stats.failed ?? 0;
+              const openedCount = stats.opened ?? 0;
+              const repliedCount = stats.replied ?? 0;
+              const isThisCampaignBusy = actionCampaignId === campaign.id;
+              const isAnyActionBusy = Boolean(actionType);
 
-                <div className="grid grid-cols-4 gap-4 mb-4">
-                  <div className="text-center p-3 bg-gray-50 rounded">
-                    <p className="text-2xl font-semibold text-gray-900">{campaign.stats.total}</p>
-                    <p className="text-sm text-gray-500">Total</p>
+              return (
+                <div
+                  key={campaign.id}
+                  className="bg-white border border-gray-200 rounded-lg p-6 hover:shadow-md transition-shadow cursor-pointer"
+                  onClick={() => onSelectCampaign(campaign)}
+                >
+                  <div className="flex items-start justify-between mb-4">
+                    <div>
+                      <h3 className="text-lg font-medium text-gray-900">{campaign.name}</h3>
+                      <p className="text-sm text-gray-500">
+                        Created {campaign.createdAt ? new Date(campaign.createdAt).toLocaleDateString() : 'N/A'}
+                        {' • '}
+                        {totalCount} {totalCount === 1 ? 'recipient' : 'recipients'}
+                      </p>
+                    </div>
+                    <span className={`px-3 py-1 rounded-full text-sm font-medium ${statusMeta.badgeClass}`}>
+                      {statusMeta.label}
+                    </span>
                   </div>
-                  <div className="text-center p-3 bg-blue-50 rounded">
-                    <p className="text-2xl font-semibold text-blue-700">{campaign.stats.sent}</p>
-                    <p className="text-sm text-gray-500">Sent</p>
-                  </div>
-                  <div className="text-center p-3 bg-green-50 rounded">
-                    <p className="text-2xl font-semibold text-green-700">{campaign.stats.opened}</p>
-                    <p className="text-sm text-gray-500">Opened</p>
-                  </div>
-                  <div className="text-center p-3 bg-purple-50 rounded">
-                    <p className="text-2xl font-semibold text-purple-700">{campaign.stats.replied}</p>
-                    <p className="text-sm text-gray-500">Replied</p>
-                  </div>
-                </div>
 
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2 text-sm text-gray-600">
-                    {campaign.attachResume && campaign.resumeAttached !== false ? (
-                      campaign.status === 'completed' || resume ? (
-                        <span className="flex items-center gap-1">
-                          <FileText className="w-4 h-4" />
-                          Resume attached as PDF
-                        </span>
-                      ) : (
-                        <span className="flex items-center gap-1 text-amber-600">
-                          <AlertCircle className="w-4 h-4" />
-                          Resume attachment enabled (upload PDF before sending)
-                        </span>
-                      )
-                    ) : (
-                      <span className="flex items-center gap-1">
-                        <Mail className="w-4 h-4" />
-                        No resume attached
-                      </span>
-                    )}
-                  </div>
-                  {campaign.status === 'draft' && (
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onSendCampaign(campaign.id);
-                      }}
-                      className="bg-green-600 hover:bg-green-700 text-white px-4 py-2 rounded text-sm font-medium"
+                  {scheduleInfo && (
+                    <div
+                      className={`mb-4 px-3 py-2 rounded border text-sm flex flex-wrap items-center gap-x-4 gap-y-1 ${
+                        campaign.status === 'scheduled'
+                          ? 'bg-indigo-50 border-indigo-200 text-indigo-900'
+                          : 'bg-gray-50 border-gray-200 text-gray-700'
+                      }`}
                     >
-                      Send Campaign
-                    </button>
+                      <span className="flex items-center gap-1.5 font-medium">
+                        <Clock className="w-4 h-4 text-indigo-600" />
+                        Scheduled:
+                      </span>
+                      <span>Date: <strong>{scheduleInfo.dateLabel}</strong></span>
+                      <span>Time: <strong>{scheduleInfo.timeLabel}</strong></span>
+                      <span>Timezone: <strong>{scheduleInfo.timezoneLabel}</strong></span>
+                    </div>
                   )}
+
+                  {campaign.status === 'sending' && campaign.cancelRequested && (
+                    <div className="mb-4 px-3 py-2 rounded bg-amber-50 border border-amber-200 text-sm text-amber-800 flex items-center gap-2">
+                      <AlertCircle className="w-4 h-4 text-amber-600 flex-shrink-0" />
+                      <span>Cancellation requested — sending will stop before the next recipient.</span>
+                    </div>
+                  )}
+
+                  {campaign.status === 'failed' && campaign.lastError && (
+                    <div className="mb-4 px-3 py-2 rounded bg-red-50 border border-red-200 text-sm text-red-700 flex items-start gap-2">
+                      <AlertCircle className="w-4 h-4 text-red-600 flex-shrink-0 mt-0.5" />
+                      <span>{campaign.lastError}</span>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-4 mb-4">
+                    <div className="text-center p-3 bg-gray-50 rounded">
+                      <p className="text-2xl font-semibold text-gray-900">{totalCount}</p>
+                      <p className="text-sm text-gray-500">Total</p>
+                    </div>
+                    <div className="text-center p-3 bg-blue-50 rounded">
+                      <p className="text-2xl font-semibold text-blue-700">{sentCount}</p>
+                      <p className="text-sm text-gray-500">Sent</p>
+                    </div>
+                    <div className="text-center p-3 bg-red-50 rounded">
+                      <p className="text-2xl font-semibold text-red-700">{failedCount}</p>
+                      <p className="text-sm text-gray-500">Failed</p>
+                    </div>
+                    <div className="text-center p-3 bg-green-50 rounded">
+                      <p className="text-2xl font-semibold text-green-700">{openedCount}</p>
+                      <p className="text-sm text-gray-500">Opened</p>
+                    </div>
+                    <div className="text-center p-3 bg-purple-50 rounded">
+                      <p className="text-2xl font-semibold text-purple-700">{repliedCount}</p>
+                      <p className="text-sm text-gray-500">Replied</p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-4">
+                    <div className="flex items-center gap-2 text-sm text-gray-600">
+                      {campaign.attachResume && campaign.resumeAttached !== false ? (
+                        campaign.status === 'completed' || resume ? (
+                          <span className="flex items-center gap-1">
+                            <FileText className="w-4 h-4" />
+                            Resume attached as PDF
+                          </span>
+                        ) : campaign.status === 'cancelled' || campaign.status === 'failed' ? (
+                          <span className="flex items-center gap-1 text-gray-500">
+                            <FileText className="w-4 h-4" />
+                            Resume attachment was enabled
+                          </span>
+                        ) : (
+                          <span className="flex items-center gap-1 text-amber-600">
+                            <AlertCircle className="w-4 h-4" />
+                            Resume attachment enabled (upload PDF before sending)
+                          </span>
+                        )
+                      ) : (
+                        <span className="flex items-center gap-1">
+                          <Mail className="w-4 h-4" />
+                          No resume attached
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
+                      {campaign.status === 'draft' && (
+                        <button
+                          onClick={() => onSendCampaign(campaign.id)}
+                          disabled={isAnyActionBusy}
+                          className="bg-green-600 hover:bg-green-700 disabled:bg-gray-300 text-white px-4 py-2 rounded text-sm font-medium"
+                        >
+                          {isThisCampaignBusy && actionType === 'sending' ? 'Sending...' : 'Send Campaign'}
+                        </button>
+                      )}
+
+                      {campaign.status === 'scheduled' && onCancelCampaign && (
+                        <button
+                          onClick={() => onCancelCampaign(campaign)}
+                          disabled={isAnyActionBusy}
+                          className="border border-red-300 hover:bg-red-50 text-red-700 disabled:opacity-50 px-4 py-2 rounded text-sm font-medium"
+                        >
+                          {isThisCampaignBusy && actionType === 'cancelling' ? 'Cancelling...' : 'Cancel Schedule'}
+                        </button>
+                      )}
+
+                      {campaign.status === 'sending' && !campaign.cancelRequested && onCancelCampaign && (
+                        <button
+                          onClick={() => onCancelCampaign(campaign)}
+                          disabled={isAnyActionBusy}
+                          className="border border-amber-400 hover:bg-amber-50 text-amber-800 disabled:opacity-50 px-4 py-2 rounded text-sm font-medium"
+                        >
+                          {isThisCampaignBusy && actionType === 'cancelling' ? 'Requesting Stop...' : 'Stop Sending'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
+      </div>
+    </div>
+  );
+}
+
+// Campaign Detail View
+export function CampaignDetailView({
+  campaign,
+  resume,
+  campaignNotice,
+  onDismissNotice,
+  actionCampaignId,
+  actionType,
+  onBack,
+  onRefresh,
+  onSendCampaign,
+  onCancelCampaign,
+  onDeleteCampaign,
+}) {
+  const statusMeta = getCampaignStatusMeta(campaign);
+  const scheduleInfo = formatCampaignSchedule(
+    campaign.scheduledAt,
+    campaign.scheduledTimezone
+  );
+  const stats = campaign.stats || {};
+  const recipientsList = Array.isArray(campaign.recipients) ? campaign.recipients : [];
+  const totalCount = stats.total ?? recipientsList.length;
+  const sentCount = stats.sent ?? 0;
+  const failedCount = stats.failed ?? 0;
+  const openedCount = stats.opened ?? 0;
+  const repliedCount = stats.replied ?? 0;
+  const processedCount = Math.min(totalCount, sentCount + failedCount);
+  const progressPct = totalCount > 0 ? Math.round((processedCount / totalCount) * 100) : 0;
+  const isThisCampaignBusy = actionCampaignId === campaign.id;
+  const isAnyActionBusy = Boolean(actionType);
+
+  const deliveryByEmail = {};
+  (Array.isArray(campaign.emails) ? campaign.emails : []).forEach((rec) => {
+    if (rec && rec.recipient) {
+      deliveryByEmail[String(rec.recipient).trim().toLowerCase()] = rec;
+    }
+  });
+
+  return (
+    <div className="flex-1 overflow-y-auto p-8">
+      <div className="max-w-5xl mx-auto space-y-6">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <button
+              onClick={onBack}
+              className="p-2 hover:bg-gray-100 rounded-full"
+              title="Back to Campaigns"
+            >
+              <ArrowLeft className="w-5 h-5 text-gray-700" />
+            </button>
+            <div>
+              <div className="flex items-center gap-3">
+                <h1 className="text-2xl font-medium text-gray-900">{campaign.name}</h1>
+                <span className={`px-3 py-1 rounded-full text-sm font-medium ${statusMeta.badgeClass}`}>
+                  {statusMeta.label}
+                </span>
+              </div>
+              <p className="text-sm text-gray-500 mt-1">
+                Created {campaign.createdAt ? new Date(campaign.createdAt).toLocaleString() : 'N/A'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => onRefresh({ force: true })}
+              className="border border-gray-300 hover:bg-gray-50 px-3 py-2 rounded text-sm flex items-center gap-1.5"
+            >
+              <RefreshCw className="w-4 h-4" />
+              Refresh
+            </button>
+
+            {campaign.status === 'draft' && (
+              <button
+                onClick={() => onSendCampaign(campaign.id)}
+                disabled={isAnyActionBusy}
+                className="bg-green-600 hover:bg-green-700 disabled:bg-gray-300 text-white px-4 py-2 rounded text-sm font-medium"
+              >
+                {isThisCampaignBusy && actionType === 'sending' ? 'Sending...' : 'Send Campaign'}
+              </button>
+            )}
+
+            {campaign.status === 'scheduled' && onCancelCampaign && (
+              <button
+                onClick={() => onCancelCampaign(campaign)}
+                disabled={isAnyActionBusy}
+                className="border border-red-300 hover:bg-red-50 text-red-700 disabled:opacity-50 px-4 py-2 rounded text-sm font-medium"
+              >
+                {isThisCampaignBusy && actionType === 'cancelling' ? 'Cancelling...' : 'Cancel Schedule'}
+              </button>
+            )}
+
+            {campaign.status === 'sending' && !campaign.cancelRequested && onCancelCampaign && (
+              <button
+                onClick={() => onCancelCampaign(campaign)}
+                disabled={isAnyActionBusy}
+                className="border border-amber-400 hover:bg-amber-50 text-amber-800 disabled:opacity-50 px-4 py-2 rounded text-sm font-medium"
+              >
+                {isThisCampaignBusy && actionType === 'cancelling' ? 'Requesting Stop...' : 'Stop Sending'}
+              </button>
+            )}
+
+            {campaign.status !== 'sending' && onDeleteCampaign && (
+              <button
+                onClick={() => onDeleteCampaign(campaign)}
+                disabled={isAnyActionBusy}
+                className="border border-gray-300 hover:bg-red-50 hover:text-red-700 text-gray-700 disabled:opacity-50 px-3 py-2 rounded text-sm flex items-center gap-1.5"
+              >
+                <Trash2 className="w-4 h-4" />
+                {isThisCampaignBusy && actionType === 'deleting' ? 'Deleting...' : 'Delete'}
+              </button>
+            )}
+          </div>
+        </div>
+
+        <CampaignNoticeBanner notice={campaignNotice} onDismiss={onDismissNotice} />
+
+        {/* Cancellation State Banner */}
+        {campaign.status === 'sending' && campaign.cancelRequested && (
+          <div className="bg-amber-50 border border-amber-200 rounded-lg p-4 text-sm text-amber-900 flex items-start gap-3">
+            <AlertCircle className="w-5 h-5 text-amber-600 flex-shrink-0 mt-0.5" />
+            <div>
+              <p className="font-semibold">Cooperative Cancellation Requested</p>
+              <p className="mt-0.5">
+                The backend will stop sending before the next recipient. Emails already sent remain recorded.
+              </p>
+            </div>
+          </div>
+        )}
+
+        {campaign.status === 'cancelled' && (
+          <div className="bg-gray-100 border border-gray-300 rounded-lg p-4 text-sm text-gray-800 flex items-start gap-3">
+            <Clock className="w-5 h-5 text-gray-600 flex-shrink-0 mt-0.5" />
+            <div>
+              <p className="font-semibold">Campaign Cancelled</p>
+              <p className="mt-0.5">
+                {campaign.cancelledAt
+                  ? `Cancelled at ${new Date(campaign.cancelledAt).toLocaleString()}. `
+                  : 'This campaign was cancelled. '}
+                {sentCount > 0
+                  ? `${sentCount} recipient(s) had already been sent before cancellation.`
+                  : 'No emails were sent.'}
+              </p>
+            </div>
+          </div>
+        )}
+
+        {/* Last Error Banner */}
+        {campaign.lastError && (
+          <div className="bg-red-50 border border-red-200 rounded-lg p-4 text-sm text-red-800 flex items-start gap-3">
+            <AlertCircle className="w-5 h-5 text-red-600 flex-shrink-0 mt-0.5" />
+            <div>
+              <p className="font-semibold">Last Error</p>
+              <p className="mt-0.5">{campaign.lastError}</p>
+            </div>
+          </div>
+        )}
+
+        {/* Schedule & Configuration Details */}
+        <div className="bg-white border border-gray-200 rounded-lg p-6">
+          <h2 className="text-lg font-medium text-gray-900 mb-4">Schedule &amp; Delivery Details</h2>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 text-sm">
+            <div className="p-3 bg-gray-50 rounded">
+              <p className="text-gray-500">Status</p>
+              <p className="font-medium text-gray-900 mt-1">{statusMeta.label}</p>
+            </div>
+            <div className="p-3 bg-gray-50 rounded">
+              <p className="text-gray-500">Scheduled Date &amp; Time</p>
+              <p className="font-medium text-gray-900 mt-1">
+                {scheduleInfo
+                  ? `${scheduleInfo.dateLabel} at ${scheduleInfo.timeLabel}`
+                  : 'Not scheduled (Manual / Draft)'}
+              </p>
+            </div>
+            <div className="p-3 bg-gray-50 rounded">
+              <p className="text-gray-500">Timezone</p>
+              <p className="font-medium text-gray-900 mt-1">
+                {scheduleInfo ? scheduleInfo.timezoneLabel : '—'}
+              </p>
+              {scheduleInfo && (
+                <p className="text-xs text-gray-500 mt-0.5">UTC: {scheduleInfo.utcIso}</p>
+              )}
+            </div>
+            <div className="p-3 bg-gray-50 rounded">
+              <p className="text-gray-500">Resume Attachment</p>
+              <p className="font-medium text-gray-900 mt-1">
+                {campaign.attachResume
+                  ? campaign.status === 'completed' || resume
+                    ? 'PDF Attached'
+                    : 'Enabled (No active PDF)'
+                  : 'Disabled'}
+              </p>
+            </div>
+          </div>
+        </div>
+
+        {/* Recipient Progress & Counts */}
+        <div className="bg-white border border-gray-200 rounded-lg p-6 space-y-4">
+          <div className="flex items-center justify-between">
+            <h2 className="text-lg font-medium text-gray-900">Recipient Progress</h2>
+            <span className="text-sm text-gray-600">
+              {processedCount} of {totalCount} processed ({progressPct}%)
+            </span>
+          </div>
+
+          <div className="w-full h-2.5 bg-gray-100 rounded-full overflow-hidden">
+            <div
+              className={`h-full transition-all ${
+                failedCount > 0 && sentCount === 0
+                  ? 'bg-red-500'
+                  : failedCount > 0
+                    ? 'bg-amber-500'
+                    : 'bg-blue-600'
+              }`}
+              style={{ width: `${progressPct}%` }}
+            />
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-4">
+            <div className="text-center p-3 bg-gray-50 rounded">
+              <p className="text-2xl font-semibold text-gray-900">{totalCount}</p>
+              <p className="text-sm text-gray-500">Total</p>
+            </div>
+            <div className="text-center p-3 bg-blue-50 rounded">
+              <p className="text-2xl font-semibold text-blue-700">{sentCount}</p>
+              <p className="text-sm text-gray-500">Sent</p>
+            </div>
+            <div className="text-center p-3 bg-red-50 rounded">
+              <p className="text-2xl font-semibold text-red-700">{failedCount}</p>
+              <p className="text-sm text-gray-500">Failed</p>
+            </div>
+            <div className="text-center p-3 bg-green-50 rounded">
+              <p className="text-2xl font-semibold text-green-700">{openedCount}</p>
+              <p className="text-sm text-gray-500">Opened</p>
+            </div>
+            <div className="text-center p-3 bg-purple-50 rounded">
+              <p className="text-2xl font-semibold text-purple-700">{repliedCount}</p>
+              <p className="text-sm text-gray-500">Replied</p>
+            </div>
+          </div>
+        </div>
+
+        {/* Recipients Table */}
+        <div className="bg-white border border-gray-200 rounded-lg p-6">
+          <h2 className="text-lg font-medium text-gray-900 mb-4">
+            Recipients ({recipientsList.length})
+          </h2>
+          {recipientsList.length === 0 ? (
+            <p className="text-sm text-gray-500">No recipients listed.</p>
+          ) : (
+            <div className="divide-y divide-gray-100 max-h-96 overflow-y-auto">
+              {recipientsList.map((entry, idx) => {
+                const emailAddr = typeof entry === 'string' ? entry : (entry?.email || '');
+                const name = typeof entry === 'object' && entry ? entry.name : '';
+                const company = typeof entry === 'object' && entry ? entry.company : '';
+                const position = typeof entry === 'object' && entry ? entry.position : '';
+                const delivery = deliveryByEmail[emailAddr.trim().toLowerCase()];
+                const recMeta = getRecipientDeliveryMeta(delivery, campaign.status);
+
+                return (
+                  <div key={`${emailAddr}-${idx}`} className="py-3 flex items-center justify-between gap-4 text-sm">
+                    <div className="min-w-0">
+                      <p className="font-medium text-gray-900 truncate">
+                        {name ? `${name} <${emailAddr}>` : emailAddr}
+                      </p>
+                      {(company || position) && (
+                        <p className="text-xs text-gray-500 truncate">
+                          {[position, company].filter(Boolean).join(' • ')}
+                        </p>
+                      )}
+                      {delivery?.error && (
+                        <p className="text-xs text-red-600 mt-0.5">{delivery.error}</p>
+                      )}
+                    </div>
+                    <span
+                      className={`px-2.5 py-0.5 rounded-full text-xs font-medium flex-shrink-0 ${recMeta.badgeClass}`}
+                    >
+                      {recMeta.label}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );
@@ -894,6 +2124,12 @@ export default function MailCo() {
   const [campaigns, setCampaigns] = useState([]);
   const [selectedCampaign, setSelectedCampaign] = useState(null);
   const [campaignsLoading, setCampaignsLoading] = useState(false);
+  const [campaignAction, setCampaignAction] = useState({ id: null, type: null });
+  const [campaignNotice, setCampaignNotice] = useState(null);
+  const isMountedRef = React.useRef(true);
+  const prevCampaignSnapRef = React.useRef(null);
+  const suppressNextAutoEmailSyncRef = React.useRef(false);
+  const campaignRefreshControllerRef = React.useRef(null);
 
   // Gmail state
   const [gmailConnected, setGmailConnected] = useState(false);
@@ -937,6 +2173,13 @@ export default function MailCo() {
     { id: 'analytics', name: 'Analytics', icon: BarChart3, page: 'analytics' },
   ];
 
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
   // Load resume, campaigns, Gmail status, and emails on mount
   useEffect(() => {
     loadResume();
@@ -966,23 +2209,66 @@ export default function MailCo() {
     }
   };
 
-  const loadCampaigns = async () => {
-    setCampaignsLoading(true);
-    try {
-      const data = await apiRequest('/campaigns');
-      if (Array.isArray(data)) {
+  if (!campaignRefreshControllerRef.current) {
+    campaignRefreshControllerRef.current = createCampaignRefreshController({
+      fetchCampaigns: () => apiRequest('/campaigns'),
+      onApply: (data) => {
+        const shouldSyncSent =
+          !suppressNextAutoEmailSyncRef.current &&
+          shouldRefreshEmailsOnCampaignUpdate(prevCampaignSnapRef.current, data);
+        suppressNextAutoEmailSyncRef.current = false;
+        prevCampaignSnapRef.current = buildCampaignSnapshotMap(data);
+
         setCampaigns(data);
-      }
-    } catch (error) {
-      console.error('Error loading campaigns:', error);
-      // Don't show alert for network errors - backend might not be running
-      if (error.message.includes('Failed to fetch')) {
-        console.warn('Backend server might not be running. Make sure Flask server is running on port 5001');
-      }
-    } finally {
-      setCampaignsLoading(false);
-    }
+        setSelectedCampaign(prev => {
+          if (!prev) return null;
+          const updated = data.find(c => c.id === prev.id);
+          return updated || null;
+        });
+
+        if (shouldSyncSent) {
+          loadEmails();
+        }
+      },
+      onLoadingChange: (isLoading) => {
+        setCampaignsLoading(isLoading);
+      },
+      onError: (error) => {
+        console.error('Error loading campaigns:', error);
+        // Don't show alert for network errors - backend might not be running
+        if (error && error.message && error.message.includes('Failed to fetch')) {
+          console.warn('Backend server might not be running. Make sure Flask server is running on port 5001');
+        }
+      },
+      isMounted: () => isMountedRef.current,
+    });
+  }
+
+  const invalidateCampaignRefresh = () => {
+    campaignRefreshControllerRef.current?.invalidate();
   };
+
+  const loadCampaigns = async ({ silent = false, force = false, suppressEmailSync = false } = {}) => {
+    if (suppressEmailSync) {
+      suppressNextAutoEmailSyncRef.current = true;
+    }
+    return campaignRefreshControllerRef.current.refresh({ silent, force });
+  };
+
+  const hasLiveScheduledOrSending = campaigns.some(
+    c => c && (c.status === 'scheduled' || c.status === 'sending')
+  );
+
+  // Passive read-only status refresh when viewing active scheduled/sending campaigns (never triggers sending)
+  useEffect(() => {
+    if (currentPage !== 'campaigns' || !hasLiveScheduledOrSending) {
+      return undefined;
+    }
+    const intervalId = setInterval(() => {
+      loadCampaigns({ silent: true });
+    }, 5000);
+    return () => clearInterval(intervalId);
+  }, [currentPage, hasLiveScheduledOrSending]);
 
   // Resume upload handler
   const handleResumeUpload = async (event) => {
@@ -1040,42 +2326,178 @@ export default function MailCo() {
     }
   };
 
-  // Campaign creation
+  // Campaign creation (Draft, Immediate Send Now, or Scheduled)
   const handleCreateCampaign = async (campaignData) => {
+    if (campaignAction.type) {
+      return;
+    }
+
+    const sendImmediately = Boolean(campaignData.sendImmediately);
+    const isScheduled = Boolean(campaignData.scheduledAt);
+
+    if (sendImmediately) {
+      const recipientCount = Array.isArray(campaignData.recipients) ? campaignData.recipients.length : 0;
+      if (!confirm(`Are you sure you want to send "${campaignData.name}" immediately to ${recipientCount} recipient(s)?`)) {
+        return;
+      }
+    }
+
+    setCampaignAction({ id: 'new', type: 'creating' });
+    setCampaignNotice(null);
+
     try {
-      await apiRequest('/campaigns', {
+      const requestBody = {
+        name: campaignData.name,
+        recipients: campaignData.recipients,
+        attachResume: campaignData.attachResume,
+      };
+      if (isScheduled) {
+        requestBody.scheduledAt = campaignData.scheduledAt;
+        requestBody.scheduledTimezone = campaignData.scheduledTimezone;
+      }
+
+      const created = await apiRequest('/campaigns', {
         method: 'POST',
-        body: {
-          name: campaignData.name,
-          recipients: campaignData.recipients,
-          attachResume: campaignData.attachResume,
-        },
+        body: requestBody,
       });
 
+      invalidateCampaignRefresh();
+      setSelectedCampaign(null);
       setCurrentPage('campaigns');
-      await loadCampaigns(); // Refresh to get updated list
+
+      if (sendImmediately && created && created.id !== undefined) {
+        setCampaignAction({ id: created.id, type: 'sending' });
+        try {
+          const sendResult = await apiRequest(`/campaigns/${created.id}/send`, {
+            method: 'POST',
+          });
+          invalidateCampaignRefresh();
+          setCampaignNotice({
+            type: sendResult.partialFailure ? 'info' : 'success',
+            message: `Campaign "${created.name}" sent: ${sendResult.sent} sent, ${sendResult.failed} failed.`,
+          });
+        } catch (sendError) {
+          invalidateCampaignRefresh();
+          console.error('Error sending newly created campaign:', sendError);
+          setCampaignNotice({
+            type: 'error',
+            message: sendError.status
+              ? `Campaign created as draft, but sending failed: ${sendError.message}`
+              : 'Campaign created, but failed to send emails.',
+          });
+        } finally {
+          await loadCampaigns({ force: true, suppressEmailSync: true });
+          await loadEmails();
+        }
+        return;
+      }
+
+      if (isScheduled && created) {
+        const info = formatCampaignSchedule(created.scheduledAt, created.scheduledTimezone);
+        setCampaignNotice({
+          type: 'success',
+          message: info
+            ? `Campaign "${created.name}" scheduled for ${info.dateLabel} at ${info.timeLabel} (${info.timezoneLabel}).`
+            : `Campaign "${created.name}" scheduled successfully.`,
+        });
+      } else if (created) {
+        setCampaignNotice({
+          type: 'success',
+          message: `Draft campaign "${created.name}" created.`,
+        });
+      }
+
+      await loadCampaigns({ force: true });
     } catch (error) {
       console.error('Error creating campaign:', error);
-      alert(error.status ? `Error: ${error.message}` : 'Failed to create campaign');
+      throw error;
+    } finally {
+      setCampaignAction({ id: null, type: null });
     }
   };
 
   const handleSendCampaign = async (campaignId) => {
+    if (campaignAction.type) {
+      return;
+    }
     if (!confirm('Are you sure you want to send this campaign? This will send emails to all recipients.')) {
       return;
     }
 
+    setCampaignAction({ id: campaignId, type: 'sending' });
+    setCampaignNotice(null);
     try {
       const result = await apiRequest(`/campaigns/${campaignId}/send`, {
         method: 'POST',
       });
 
-      alert(`Campaign sent! ${result.sent} emails sent, ${result.failed} failed.`);
-      await loadCampaigns(); // Refresh campaigns
-      await loadEmails(); // Refresh sent folder counts and list
+      invalidateCampaignRefresh();
+      setCampaignNotice({
+        type: result.partialFailure ? 'info' : 'success',
+        message: `Campaign sent! ${result.sent} emails sent, ${result.failed} failed.`,
+      });
+      await loadCampaigns({ force: true, suppressEmailSync: true });
+      await loadEmails();
     } catch (error) {
+      invalidateCampaignRefresh();
       console.error('Error sending campaign:', error);
-      alert(error.status ? `Error: ${error.message}` : 'Failed to send campaign');
+      const errText = error.status ? `Error: ${error.message}` : 'Failed to send campaign';
+      setCampaignNotice({ type: 'error', message: errText });
+      await loadCampaigns({ silent: true, force: true });
+    } finally {
+      setCampaignAction({ id: null, type: null });
+    }
+  };
+
+  const handleCancelCampaign = async (campaign) => {
+    return executeCancelCampaignAction({
+      campaign,
+      currentActionType: campaignAction.type,
+      confirmFn: (msg) => confirm(msg),
+      requestFn: apiRequest,
+      invalidateRefresh: invalidateCampaignRefresh,
+      applyCampaignUpdate: (updatedCampaign) => {
+        setCampaigns(prev => prev.map(c => (c.id === updatedCampaign.id ? updatedCampaign : c)));
+        setSelectedCampaign(prev => (prev && prev.id === updatedCampaign.id ? updatedCampaign : prev));
+      },
+      setAction: setCampaignAction,
+      setNotice: setCampaignNotice,
+      refreshCampaigns: loadCampaigns,
+    });
+  };
+
+  const handleDeleteCampaign = async (campaign) => {
+    if (!campaign || campaign.id === undefined || campaignAction.type) {
+      return;
+    }
+    if (!confirm(`Delete campaign "${campaign.name}"? This action cannot be undone.`)) {
+      return;
+    }
+
+    setCampaignAction({ id: campaign.id, type: 'deleting' });
+    setCampaignNotice(null);
+
+    try {
+      await apiRequest(`/campaigns/${campaign.id}`, {
+        method: 'DELETE',
+      });
+      invalidateCampaignRefresh();
+      setSelectedCampaign(prev => (prev && prev.id === campaign.id ? null : prev));
+      setCampaignNotice({
+        type: 'success',
+        message: `Campaign "${campaign.name}" deleted.`,
+      });
+      await loadCampaigns({ silent: true, force: true });
+    } catch (error) {
+      invalidateCampaignRefresh();
+      console.error('Error deleting campaign:', error);
+      setCampaignNotice({
+        type: 'error',
+        message: error.message || 'Failed to delete campaign.',
+      });
+      await loadCampaigns({ silent: true, force: true });
+    } finally {
+      setCampaignAction({ id: null, type: null });
     }
   };
 
@@ -1323,19 +2745,53 @@ export default function MailCo() {
           onCreateCampaign={handleCreateCampaign}
           onCancel={() => setCurrentPage('campaigns')}
           resume={resume}
+          isSubmitting={campaignAction.type === 'creating' || campaignAction.type === 'sending'}
         />
       );
     }
     if (currentPage === 'campaigns') {
+      const activeSelectedCampaign = selectedCampaign
+        ? campaigns.find(c => c.id === selectedCampaign.id) || selectedCampaign
+        : null;
+
+      if (activeSelectedCampaign) {
+        return (
+          <CampaignDetailView
+            campaign={activeSelectedCampaign}
+            resume={resume}
+            campaignNotice={campaignNotice}
+            onDismissNotice={() => setCampaignNotice(null)}
+            actionCampaignId={campaignAction.id}
+            actionType={campaignAction.type}
+            onBack={() => setSelectedCampaign(null)}
+            onRefresh={loadCampaigns}
+            onSendCampaign={handleSendCampaign}
+            onCancelCampaign={handleCancelCampaign}
+            onDeleteCampaign={handleDeleteCampaign}
+          />
+        );
+      }
+
       return (
         <CampaignsPage
           campaigns={campaigns}
           campaignsLoading={campaignsLoading}
           resume={resume}
+          campaignNotice={campaignNotice}
+          onDismissNotice={() => setCampaignNotice(null)}
+          actionCampaignId={campaignAction.id}
+          actionType={campaignAction.type}
           onRefresh={loadCampaigns}
-          onNewCampaign={() => setCurrentPage('create-campaign')}
-          onSelectCampaign={setSelectedCampaign}
+          onNewCampaign={() => {
+            setCampaignNotice(null);
+            setCurrentPage('create-campaign');
+          }}
+          onSelectCampaign={(c) => {
+            setCampaignNotice(null);
+            setSelectedCampaign(c);
+          }}
           onSendCampaign={handleSendCampaign}
+          onCancelCampaign={handleCancelCampaign}
         />
       );
     }
@@ -1443,6 +2899,13 @@ export default function MailCo() {
                   if (item.page === 'inbox') {
                     setActiveFolder('inbox');
                     setSelectedEmail(null);
+                    if (hasLiveScheduledOrSending) {
+                      loadCampaigns({ silent: true });
+                    }
+                  }
+                  if (item.page === 'campaigns') {
+                    setSelectedCampaign(null);
+                    loadCampaigns({ silent: true });
                   }
                 }}
                 className={`flex items-center gap-4 px-6 py-2 cursor-pointer hover:bg-gray-100 rounded-r-full mr-2 ${isActive ? 'bg-blue-100 text-blue-600 font-medium' : 'text-gray-700'
@@ -1465,6 +2928,9 @@ export default function MailCo() {
                     onClick={() => {
                       setActiveFolder(folder.id);
                       setSelectedEmail(null);
+                      if (folder.id === 'sent' && hasLiveScheduledOrSending) {
+                        loadCampaigns({ silent: true });
+                      }
                     }}
                     className={`flex items-center gap-4 px-6 py-2 cursor-pointer hover:bg-gray-100 rounded-r-full mr-2 ${isActive ? 'bg-blue-100 text-blue-600 font-medium' : 'text-gray-700'
                       }`}

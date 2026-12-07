@@ -10,6 +10,7 @@ MAIL-CO is a privacy-focused cold email outreach application that runs locally o
 - **📄 Resume Attachment**: Upload your PDF resume once, and automatically attach it to campaign emails.
 - **✍️ Dynamic Templates**: Personalize email templates using Jinja2 syntax (e.g., `{{ company_name }}`, `{{ position }}`).
 - **📊 Campaign Management**: Create campaigns, upload CSV/Excel recipient lists, and track outreach metrics.
+- **⏰ Scheduled Campaigns**: Send campaigns immediately or schedule them for a future date, time, and timezone—executed automatically by the backend scheduler even if the browser is closed, with cancellation support. *(Note on DST transitions: nonexistent spring-forward gap times are rejected, and ambiguous fall-back repeated-hour times resolve to the first occurrence.)*
 - **⭐ Starred & Drafts**: Manage important conversations directly from the app.
 
 ---
