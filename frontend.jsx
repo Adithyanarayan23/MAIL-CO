@@ -22,7 +22,11 @@ import React, { useEffect, useState } from 'react';
 
 import { ComposeModal } from './frontend/components/emails/ComposeModal.jsx';
 import { Sidebar } from './frontend/components/layout/Sidebar.jsx';
-import { MAIL_FOLDER_DEFINITIONS, MENU_ITEMS } from './frontend/constants/navigation.js';
+import { MENU_ITEMS } from './frontend/constants/navigation.js';
+import { useCompose } from './frontend/hooks/useCompose.js';
+import { useEmails } from './frontend/hooks/useEmails.js';
+import { useGmail } from './frontend/hooks/useGmail.js';
+import { useResume } from './frontend/hooks/useResume.js';
 import { AnalyticsPage } from './frontend/pages/AnalyticsPage.jsx';
 import { CampaignCreationPage } from './frontend/pages/CampaignCreationPage.jsx';
 import {
@@ -54,10 +58,6 @@ import {
   normalizeTimezoneId,
   resolveScheduledDateTime,
 } from './frontend/utils/dateTime.js';
-import {
-  filterEmailsByFolderAndQuery,
-  matchesEmailIdentifier,
-} from './frontend/utils/emailHelpers.js';
 
 export {
   AnalyticsPage,
@@ -88,16 +88,32 @@ export {
 
 export default function MailCo() {
   const [currentPage, setCurrentPage] = useState('inbox');
-  const [activeFolder, setActiveFolder] = useState('inbox');
-  const [selectedEmail, setSelectedEmail] = useState(null);
-  const [emails, setEmails] = useState([]);
-  const [searchQuery, setSearchQuery] = useState('');
-  const [isComposeOpen, setIsComposeOpen] = useState(false);
-  const [composeMinimized, setComposeMinimized] = useState(false);
 
-  // Resume state
-  const [resume, setResume] = useState(null);
-  const [resumeLoading, setResumeLoading] = useState(false);
+  // Mailbox state and actions
+  const {
+    activeFolder,
+    selectedEmail,
+    searchQuery,
+    setSearchQuery,
+    filteredEmails,
+    folders,
+    loadEmails,
+    toggleStar,
+    toggleRead,
+    handleEmailClick,
+    clearSelectedEmail,
+    selectFolder,
+    resetToInbox,
+  } = useEmails();
+
+  // Resume state and actions
+  const {
+    resume,
+    resumeLoading,
+    loadResume,
+    handleResumeUpload,
+    handleResumeRemove,
+  } = useResume();
 
   // Campaign state
   const [campaigns, setCampaigns] = useState([]);
@@ -110,42 +126,39 @@ export default function MailCo() {
   const suppressNextAutoEmailSyncRef = React.useRef(false);
   const campaignRefreshControllerRef = React.useRef(null);
 
-  // Gmail state
-  const [gmailConnected, setGmailConnected] = useState(false);
-  const [gmailEmail, setGmailEmail] = useState('');
-  const [syncing, setSyncing] = useState(false);
+  // Gmail OAuth and sync state
+  const {
+    gmailConnected,
+    gmailEmail,
+    syncing,
+    checkGmailStatus,
+    connectGmail,
+    syncEmails,
+  } = useGmail({ refreshEmails: loadEmails });
 
-  // Compose state
-  const [composeTo, setComposeTo] = useState('');
-  const [composeSubject, setComposeSubject] = useState('');
-  const [composeBody, setComposeBody] = useState('');
-  const [composeAttachments, setComposeAttachments] = useState([]);
-  const [sending, setSending] = useState(false);
-  const fileInputRef = React.useRef(null);
+  // Compose modal state and actions
+  const {
+    isComposeOpen,
+    composeMinimized,
+    composeTo,
+    setComposeTo,
+    composeSubject,
+    setComposeSubject,
+    composeBody,
+    setComposeBody,
+    composeAttachments,
+    sending,
+    fileInputRef,
+    openCompose,
+    closeCompose,
+    toggleComposeMinimized,
+    handleAttachmentClick,
+    handleFileChange,
+    removeAttachment,
+    handleSendEmail,
+  } = useCompose({ refreshEmails: loadEmails });
 
   // SECTION 03: Navigation Metadata and Lifecycle Effects
-
-  const handleAttachmentClick = () => {
-    fileInputRef.current?.click();
-  };
-
-  const handleFileChange = (e) => {
-    if (e.target.files && e.target.files.length > 0) {
-      setComposeAttachments([...composeAttachments, ...Array.from(e.target.files)]);
-    }
-  };
-
-  const removeAttachment = (index) => {
-    setComposeAttachments(composeAttachments.filter((_, i) => i !== index));
-  };
-
-  const folders = MAIL_FOLDER_DEFINITIONS.map((folderDef) => ({
-    ...folderDef,
-    count:
-      folderDef.id === 'starred'
-        ? emails.filter((e) => e.starred).length
-        : emails.filter((e) => e.folder === folderDef.id).length,
-  }));
 
   const menuItems = MENU_ITEMS;
 
@@ -164,28 +177,7 @@ export default function MailCo() {
     loadEmails();
   }, []);
 
-  // SECTION 04: Resume and Campaign Refresh Coordination
-
-  const loadResume = async () => {
-    try {
-      const data = await apiRequest('/resume');
-      if (data) {
-        setResume({
-          name: data.filename || data.name,
-          size: data.size || '',
-          uploadedAt: data.uploadedAt || null,
-        });
-      }
-    } catch (error) {
-      if (error.status === 404) {
-        // Resume might not exist yet, that's okay
-        setResume(null);
-        console.log('No resume found');
-      } else if (!error.message.includes('Failed to fetch')) {
-        console.error('Error loading resume:', error);
-      }
-    }
-  };
+  // SECTION 04: Campaign Refresh Coordination
 
   if (!campaignRefreshControllerRef.current) {
     campaignRefreshControllerRef.current = createCampaignRefreshController({
@@ -254,69 +246,7 @@ export default function MailCo() {
     return () => clearInterval(intervalId);
   }, [currentPage, hasLiveScheduledOrSending]);
 
-  // SECTION 05: Resume and Campaign Action Handlers
-
-  const handleResumeUpload = async (event) => {
-    const file = event.target.files?.[0];
-    if (!file) {
-      return;
-    }
-
-    const hasPdfExtension = Boolean(file.name && file.name.toLowerCase().endsWith('.pdf'));
-    const normalizedMime = (file.type || '').toLowerCase();
-    const allowedMimeTypes = [
-      'application/pdf',
-      'application/x-pdf',
-      'application/octet-stream',
-      '',
-    ];
-
-    if (!hasPdfExtension || !allowedMimeTypes.includes(normalizedMime)) {
-      alert('Invalid file type. Please upload a PDF file (.pdf).');
-      event.target.value = '';
-      return;
-    }
-
-    setResumeLoading(true);
-    const formData = new FormData();
-    formData.append('file', file);
-
-    try {
-      const data = await apiRequest('/resume/upload', {
-        method: 'POST',
-        body: formData,
-      });
-
-      setResume({
-        name: data.filename || data.name,
-        size: data.size || '',
-        uploadedAt: data.uploadedAt || null,
-      });
-    } catch (error) {
-      console.error('Error uploading resume:', error);
-      alert(error.status ? `Error: ${error.message}` : 'Failed to upload resume');
-    } finally {
-      setResumeLoading(false);
-      event.target.value = '';
-    }
-  };
-
-  const handleResumeRemove = async () => {
-    if (!resume) return;
-
-    try {
-      await apiRequest(`/resume/${encodeURIComponent(resume.name)}`, {
-        method: 'DELETE',
-      });
-
-      setResume(null);
-    } catch (error) {
-      console.error('Error removing resume:', error);
-      alert(
-        error.status ? `Failed to remove resume: ${error.message}` : 'Failed to remove resume'
-      );
-    }
-  };
+  // SECTION 05: Campaign Action Handlers
 
   // Campaign creation (Draft, Immediate Send Now, or Scheduled)
   const handleCreateCampaign = async (campaignData) => {
@@ -507,210 +437,7 @@ export default function MailCo() {
     }
   };
 
-  // SECTION 06: Gmail, Mailbox, and Compose Handlers
-
-  const checkGmailStatus = async () => {
-    try {
-      const data = await apiRequest('/gmail/status');
-      if (data) {
-        setGmailConnected(data.connected);
-        setGmailEmail(data.email || '');
-      }
-    } catch (error) {
-      // Don't show error for network issues - backend might not be running
-      if (!error.message.includes('Failed to fetch')) {
-        console.error('Error checking Gmail status:', error);
-      }
-    }
-  };
-
-  const connectGmail = async () => {
-    try {
-      const data = await apiRequest('/gmail/auth');
-      if (data && data.auth_url) {
-        window.location.href = data.auth_url;
-      } else {
-        alert('Error: No authorization URL received');
-      }
-    } catch (error) {
-      if (error.status) {
-        console.error('Gmail auth error:', error.data || error);
-        alert(
-          `Error: ${
-            error.message ||
-            'Failed to connect Gmail. Please check if client_secret.json file exists in the project root.'
-          }`
-        );
-      } else {
-        console.error('Error connecting Gmail:', error);
-        alert(
-          `Failed to connect Gmail: ${error.message}\n\nMake sure:\n1. client_secret.json file exists in project root\n2. Backend server is running\n3. Check browser console for details`
-        );
-      }
-    }
-  };
-
-  const syncEmails = async () => {
-    setSyncing(true);
-    try {
-      const data = await apiRequest('/emails/sync', {
-        method: 'POST',
-      });
-      alert(`Synced ${data.synced} emails (${data.inbox} inbox, ${data.sent} sent)`);
-      await loadEmails();
-    } catch (error) {
-      console.error('Error syncing emails:', error);
-      alert(error.status ? `Error: ${error.message}` : 'Failed to sync emails');
-    } finally {
-      setSyncing(false);
-    }
-  };
-
-  const loadEmails = async () => {
-    try {
-      const data = await apiRequest('/emails?folder=all');
-      if (Array.isArray(data)) {
-        setEmails(data);
-      }
-    } catch (error) {
-      // Don't show error for network issues - backend might not be running
-      if (!error.message.includes('Failed to fetch')) {
-        console.error('Error loading emails:', error);
-      }
-    }
-  };
-
-  const toggleStar = async (emailId, e) => {
-    if (e) e.stopPropagation();
-    if (emailId === undefined || emailId === null) return;
-
-    try {
-      const data = await apiRequest(`/emails/${encodeURIComponent(emailId)}/star`, {
-        method: 'POST',
-      });
-      if (data && typeof data.starred === 'boolean') {
-        setEmails((prevEmails) =>
-          prevEmails.map((email) =>
-            matchesEmailIdentifier(email, emailId) ? { ...email, starred: data.starred } : email
-          )
-        );
-        setSelectedEmail((prevSelected) =>
-          matchesEmailIdentifier(prevSelected, emailId)
-            ? { ...prevSelected, starred: data.starred }
-            : prevSelected
-        );
-      }
-    } catch (error) {
-      console.error('Error toggling star:', error);
-    }
-  };
-
-  const toggleRead = async (emailId, explicitRead) => {
-    if (emailId === undefined || emailId === null) return;
-
-    const currentItem =
-      emails.find((email) => matchesEmailIdentifier(email, emailId)) ||
-      (matchesEmailIdentifier(selectedEmail, emailId) ? selectedEmail : null);
-    const previousRead = currentItem ? Boolean(currentItem.read) : false;
-    const nextRead = typeof explicitRead === 'boolean' ? explicitRead : !previousRead;
-
-    setEmails((prevEmails) =>
-      prevEmails.map((email) =>
-        matchesEmailIdentifier(email, emailId) ? { ...email, read: nextRead } : email
-      )
-    );
-    setSelectedEmail((prevSelected) =>
-      matchesEmailIdentifier(prevSelected, emailId)
-        ? { ...prevSelected, read: nextRead }
-        : prevSelected
-    );
-
-    try {
-      const data = await apiRequest(`/emails/${encodeURIComponent(emailId)}/read`, {
-        method: 'POST',
-        body: typeof explicitRead === 'boolean' ? { read: explicitRead } : {},
-      });
-      if (data && typeof data.read === 'boolean') {
-        setEmails((prevEmails) =>
-          prevEmails.map((email) =>
-            matchesEmailIdentifier(email, emailId) ? { ...email, read: data.read } : email
-          )
-        );
-        setSelectedEmail((prevSelected) =>
-          matchesEmailIdentifier(prevSelected, emailId)
-            ? { ...prevSelected, read: data.read }
-            : prevSelected
-        );
-      }
-    } catch (error) {
-      console.error('Error updating read status:', error);
-      setEmails((prevEmails) =>
-        prevEmails.map((email) =>
-          matchesEmailIdentifier(email, emailId) ? { ...email, read: previousRead } : email
-        )
-      );
-      setSelectedEmail((prevSelected) =>
-        matchesEmailIdentifier(prevSelected, emailId)
-          ? { ...prevSelected, read: previousRead }
-          : prevSelected
-      );
-    }
-  };
-
-  const handleEmailClick = (email) => {
-    const emailKey = email.id ?? email.gmail_id;
-    setSelectedEmail({ ...email, read: true });
-    if (!email.read) {
-      toggleRead(emailKey, true);
-    }
-  };
-
-  const handleSendEmail = async () => {
-    if (!composeTo || !composeSubject || !composeBody) {
-      alert('Please fill in all fields');
-      return;
-    }
-
-    setSending(true);
-    const formData = new FormData();
-    formData.append('to', composeTo);
-    formData.append('subject', composeSubject);
-    formData.append('body', composeBody);
-
-    composeAttachments.forEach((file) => {
-      formData.append('files', file);
-    });
-
-    try {
-      await apiRequest('/email/send', {
-        method: 'POST',
-        body: formData,
-      });
-
-      alert('Email sent successfully!');
-      setIsComposeOpen(false);
-      setComposeTo('');
-      setComposeSubject('');
-      setComposeBody('');
-      setComposeAttachments([]);
-      loadEmails(); // Refresh sent folder
-    } catch (error) {
-      console.error('Error sending email:', error);
-      alert(
-        error.status ? `Failed to send: ${error.message}` : 'Error sending email. Check console.'
-      );
-    } finally {
-      setSending(false);
-    }
-  };
-
-  const handleBack = () => {
-    setSelectedEmail(null);
-  };
-
-  const filteredEmails = filterEmailsByFolderAndQuery(emails, activeFolder, searchQuery);
-
-  // SECTION 07: Page Routing and Shell Layout Rendering
+  // SECTION 06: Page Routing and Shell Layout Rendering
 
   const renderPage = () => {
     if (currentPage === 'profile') {
@@ -799,7 +526,7 @@ export default function MailCo() {
           onConnectGmail={connectGmail}
           onSyncEmails={syncEmails}
           onEmailClick={handleEmailClick}
-          onBack={handleBack}
+          onBack={clearSelectedEmail}
           onToggleRead={toggleRead}
           onToggleStar={toggleStar}
           onRefreshEmails={loadEmails}
@@ -811,8 +538,7 @@ export default function MailCo() {
   const handleSelectPage = (page) => {
     setCurrentPage(page);
     if (page === 'inbox') {
-      setActiveFolder('inbox');
-      setSelectedEmail(null);
+      resetToInbox();
       if (hasLiveScheduledOrSending) {
         loadCampaigns({ silent: true });
       }
@@ -824,8 +550,7 @@ export default function MailCo() {
   };
 
   const handleSelectFolder = (folderId) => {
-    setActiveFolder(folderId);
-    setSelectedEmail(null);
+    selectFolder(folderId);
     if (folderId === 'sent' && hasLiveScheduledOrSending) {
       loadCampaigns({ silent: true });
     }
@@ -838,7 +563,7 @@ export default function MailCo() {
         activeFolder={activeFolder}
         menuItems={menuItems}
         folders={folders}
-        onOpenCompose={() => setIsComposeOpen(true)}
+        onOpenCompose={openCompose}
         onSelectPage={handleSelectPage}
         onSelectFolder={handleSelectFolder}
       />
@@ -849,8 +574,8 @@ export default function MailCo() {
       <ComposeModal
         isOpen={isComposeOpen}
         minimized={composeMinimized}
-        onToggleMinimize={() => setComposeMinimized(!composeMinimized)}
-        onClose={() => setIsComposeOpen(false)}
+        onToggleMinimize={toggleComposeMinimized}
+        onClose={closeCompose}
         to={composeTo}
         onToChange={setComposeTo}
         subject={composeSubject}
