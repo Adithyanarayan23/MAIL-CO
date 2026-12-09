@@ -25,16 +25,21 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
+const creationPageSrc = fs.readFileSync(
+  path.join(REPO_ROOT, 'frontend', 'pages', 'CampaignCreationPage.jsx'),
+  'utf8'
+);
 const rootSrc = fs.readFileSync(path.join(REPO_ROOT, 'frontend.jsx'), 'utf8');
 
-// 1. Verify recipientRecords state is preserved and legacy flattening map is absent
+// 1. Verify recipientRecords state is preserved in CampaignCreationPage and legacy flattening map is absent
 assert.ok(
-  rootSrc.includes('const [recipientRecords, setRecipientRecords] = useState({});'),
-  'recipientRecords state missing in CampaignCreationPage'
+  creationPageSrc.includes('const [recipientRecords, setRecipientRecords] = useState({});'),
+  'recipientRecords state missing in CampaignCreationPage.jsx'
 );
 assert.ok(
-  !rootSrc.includes('const recipientList = data.recipients.map(r =>'),
-  'Legacy flattening map must not reappear in frontend.jsx'
+  !creationPageSrc.includes('const recipientList = data.recipients.map(r =>') &&
+    !rootSrc.includes('const recipientList = data.recipients.map(r =>'),
+  'Legacy flattening map must not reappear in CampaignCreationPage.jsx or frontend.jsx'
 );
 
 // 2. Manual + CSV recipient merge, case-insensitive deduplication, and non-destructive metadata backfilling

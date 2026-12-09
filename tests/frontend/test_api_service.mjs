@@ -60,23 +60,38 @@ assert.equal(
   'The single fetch() call must reside inside frontend/services/api.js'
 );
 
-// 2. Verify all 7 page/view components remain hoisted outside MailCo() in frontend.jsx
+// 2. Verify all extracted page/view components live in dedicated modules outside MailCo()
 const rootFrontendSrc = fs.readFileSync(FRONTEND_JSX_PATH, 'utf8');
 const mailCoIndex = rootFrontendSrc.indexOf('export default function MailCo()');
 assert.notEqual(mailCoIndex, -1, 'Expected MailCo default export in frontend.jsx');
-for (const comp of [
-  'ProfilePage',
-  'CampaignCreationPage',
-  'CampaignsPage',
-  'TemplatePage',
-  'AnalyticsPage',
-  'EmailViewPage',
-  'EmailListView',
-]) {
-  const idx = rootFrontendSrc.indexOf(`function ${comp}`);
-  assert.ok(idx !== -1 && idx < mailCoIndex, `Component ${comp} must be hoisted outside MailCo()`);
+const mailCoBody = rootFrontendSrc.slice(mailCoIndex);
+
+const expectedExtractedModules = [
+  ['ProfilePage', path.join(FRONTEND_DIR, 'pages', 'ProfilePage.jsx')],
+  ['CampaignCreationPage', path.join(FRONTEND_DIR, 'pages', 'CampaignCreationPage.jsx')],
+  ['CampaignsPage', path.join(FRONTEND_DIR, 'pages', 'CampaignsPage.jsx')],
+  ['CampaignDetailView', path.join(FRONTEND_DIR, 'pages', 'CampaignDetailPage.jsx')],
+  ['TemplatePage', path.join(FRONTEND_DIR, 'pages', 'TemplatePage.jsx')],
+  ['AnalyticsPage', path.join(FRONTEND_DIR, 'pages', 'AnalyticsPage.jsx')],
+  ['EmailViewPage', path.join(FRONTEND_DIR, 'pages', 'EmailViewPage.jsx')],
+  ['InboxPage', path.join(FRONTEND_DIR, 'pages', 'InboxPage.jsx')],
+  ['EmailListView', path.join(FRONTEND_DIR, 'components', 'emails', 'EmailListView.jsx')],
+  ['CampaignNoticeBanner', path.join(FRONTEND_DIR, 'components', 'campaigns', 'CampaignNoticeBanner.jsx')],
+];
+
+for (const [comp, modulePath] of expectedExtractedModules) {
+  assert.ok(fs.existsSync(modulePath), `Missing extracted component module: ${modulePath}`);
+  const modSrc = fs.readFileSync(modulePath, 'utf8');
+  assert.ok(
+    modSrc.includes(`export function ${comp}`),
+    `Expected exported function ${comp} in ${path.relative(REPO_ROOT, modulePath)}`
+  );
+  assert.ok(
+    !mailCoBody.includes(`function ${comp}`),
+    `Component ${comp} must never be declared inside MailCo() or duplicated in frontend.jsx`
+  );
 }
-console.log('PASS [1. Static Hygiene]: Single centralized fetch() in services/api.js, zero hardcoded URLs, hoisted components');
+console.log('PASS [1. Static Hygiene]: Single centralized fetch() in services/api.js, zero hardcoded URLs, extracted components isolated outside MailCo()');
 
 // 3. Bundle real frontend/services/api.js via esbuild into os.tmpdir() and test runtime behavior
 const esbuildPath = path.join(REPO_ROOT, 'node_modules', 'esbuild', 'lib', 'main.js');
