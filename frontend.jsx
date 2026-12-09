@@ -7,102 +7,56 @@ import {
   MousePointer, MessageSquare, Reply, Forward, Archive, Menu, Paperclip
 } from 'lucide-react';
 
-const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '/api').replace(/\/+$/, '');
+import { apiRequest } from './frontend/services/api.js';
+import {
+  createCampaignRefreshController,
+  executeCancelCampaignAction,
+} from './frontend/services/campaignRefresh.js';
+import {
+  MAIL_FOLDER_DEFINITIONS,
+  MENU_ITEMS,
+} from './frontend/constants/navigation.js';
+import {
+  detectUserTimezone,
+  formatCampaignSchedule,
+  getAvailableTimezones,
+  getDefaultScheduleInputs,
+  getTodayDateInputInTimezone,
+  isValidTimezoneId,
+  normalizeTimezoneId,
+  resolveScheduledDateTime,
+} from './frontend/utils/dateTime.js';
+import {
+  buildCampaignSnapshotMap,
+  getCampaignStatusMeta,
+  getRecipientDeliveryMeta,
+  shouldRefreshEmailsOnCampaignUpdate,
+} from './frontend/utils/campaignStatus.js';
+import {
+  filterEmailsByFolderAndQuery,
+  matchesEmailIdentifier,
+} from './frontend/utils/emailHelpers.js';
+import {
+  buildStructuredRecipients,
+  getUniqueRecipientEmails,
+  mergeUploadedRecipients,
+} from './frontend/utils/recipientHelpers.js';
 
-const CSRF_HEADER = 'X-MailCo-Token';
-const STATE_CHANGING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
-let sessionTokenPromise = null;
-
-// Fetch (once) and cache the backend's per-process CSRF token. Failures reset the cache so
-// a later request can retry; the target request then proceeds and surfaces the server error.
-function ensureSessionToken(forceRefresh = false) {
-  if (forceRefresh) sessionTokenPromise = null;
-  if (!sessionTokenPromise) {
-    sessionTokenPromise = apiRequest('/session', { method: 'GET', _skipCsrf: true })
-      .then((data) => (data && typeof data === 'object' ? data.token || null : null))
-      .catch(() => null)
-      .then((token) => {
-        if (!token) sessionTokenPromise = null;
-        return token;
-      });
-  }
-  return sessionTokenPromise;
-}
-
-async function apiRequest(endpoint, options = {}) {
-  const normalizedPath = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
-  const url = `${API_BASE_URL}${normalizedPath}`;
-  const { _skipCsrf, _csrfRetried, ...fetchOptions } = options;
-  options = fetchOptions;
-  const method = (options.method || 'GET').toUpperCase();
-  const needsCsrf = !_skipCsrf && STATE_CHANGING_METHODS.has(method);
-
-  const headers = { ...(options.headers || {}) };
-  if (needsCsrf) {
-    const token = await ensureSessionToken(Boolean(_csrfRetried));
-    if (token) headers[CSRF_HEADER] = token;
-  }
-  let body = options.body;
-
-  if (
-    body &&
-    typeof body === 'object' &&
-    !(body instanceof FormData) &&
-    !(body instanceof Blob) &&
-    !(body instanceof URLSearchParams)
-  ) {
-    if (!headers['Content-Type'] && !headers['content-type']) {
-      headers['Content-Type'] = 'application/json';
-    }
-    body = JSON.stringify(body);
-  }
-
-  const response = await fetch(url, {
-    ...options,
-    headers,
-    body,
-  });
-
-  const contentType = response.headers.get('content-type') || '';
-  const rawText = await response.text();
-  let data = null;
-
-  if (rawText) {
-    if (contentType.includes('application/json')) {
-      try {
-        data = JSON.parse(rawText);
-      } catch {
-        data = null;
-      }
-    } else {
-      try {
-        data = JSON.parse(rawText);
-      } catch {
-        data = rawText;
-      }
-    }
-  }
-
-  // Backend restarts rotate the token: refresh it and retry the request once.
-  if (response.status === 403 && needsCsrf && !_csrfRetried) {
-    return apiRequest(endpoint, { ...options, _csrfRetried: true });
-  }
-
-  if (!response.ok) {
-    const serverMessage =
-      (data && typeof data === 'object' && (data.error || data.message)) ||
-      (typeof data === 'string' && !data.trim().startsWith('<') ? data.trim() : '') ||
-      `Request failed (${response.status}${response.statusText ? ` ${response.statusText}` : ''})`;
-
-    const error = new Error(serverMessage);
-    error.status = response.status;
-    error.statusText = response.statusText;
-    error.data = data;
-    throw error;
-  }
-
-  return data;
-}
+export {
+  buildCampaignSnapshotMap,
+  createCampaignRefreshController,
+  detectUserTimezone,
+  executeCancelCampaignAction,
+  formatCampaignSchedule,
+  getAvailableTimezones,
+  getCampaignStatusMeta,
+  getDefaultScheduleInputs,
+  getRecipientDeliveryMeta,
+  isValidTimezoneId,
+  normalizeTimezoneId,
+  resolveScheduledDateTime,
+  shouldRefreshEmailsOnCampaignUpdate,
+};
 
 // Profile/Resume Page
 function ProfilePage({ resume, resumeLoading, onResumeUpload, onResumeRemove }) {
@@ -193,526 +147,6 @@ function ProfilePage({ resume, resumeLoading, onResumeUpload, onResumeRemove }) 
   );
 }
 
-// ============================================================================
-// Campaign Scheduling, Timezone & Status Helpers
-// ============================================================================
-
-const LEGACY_TIMEZONE_ALIASES = {
-  'Asia/Calcutta': 'Asia/Kolkata',
-};
-
-const PREFERRED_TIMEZONES = [
-  'UTC',
-  'Asia/Kolkata',
-  'America/New_York',
-  'America/Chicago',
-  'America/Denver',
-  'America/Los_Angeles',
-  'Europe/London',
-  'Europe/Berlin',
-  'Europe/Paris',
-  'Asia/Dubai',
-  'Asia/Singapore',
-  'Asia/Tokyo',
-  'Australia/Sydney',
-];
-
-export function normalizeTimezoneId(tz) {
-  if (!tz || typeof tz !== 'string') return 'UTC';
-  const trimmed = tz.trim();
-  if (!trimmed) return 'UTC';
-  if (trimmed.toUpperCase() === 'UTC') return 'UTC';
-  return LEGACY_TIMEZONE_ALIASES[trimmed] || trimmed;
-}
-
-export function isValidTimezoneId(tz) {
-  if (!tz || typeof tz !== 'string') return false;
-  const normalized = normalizeTimezoneId(tz);
-  if (!normalized || normalized.startsWith('/') || normalized.includes('..') || normalized.includes('\\')) {
-    return false;
-  }
-  try {
-    new Intl.DateTimeFormat('en-US', { timeZone: normalized });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export function detectUserTimezone() {
-  try {
-    const raw = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    const normalized = normalizeTimezoneId(raw);
-    return isValidTimezoneId(normalized) ? normalized : 'UTC';
-  } catch {
-    return 'UTC';
-  }
-}
-
-export function getAvailableTimezones(currentTz) {
-  const seen = new Set();
-  const list = [];
-  const addZone = (z) => {
-    const norm = normalizeTimezoneId(z);
-    if (norm && !seen.has(norm) && isValidTimezoneId(norm)) {
-      seen.add(norm);
-      list.push(norm);
-    }
-  };
-
-  if (currentTz) addZone(currentTz);
-  addZone(detectUserTimezone());
-  PREFERRED_TIMEZONES.forEach(addZone);
-
-  if (typeof Intl !== 'undefined' && typeof Intl.supportedValuesOf === 'function') {
-    try {
-      Intl.supportedValuesOf('timeZone').forEach(addZone);
-    } catch {
-      // Ignore environments without supportedValuesOf('timeZone')
-    }
-  }
-
-  return list;
-}
-
-function getWallPartsInTimezone(epochMs, timeZone) {
-  const formatter = new Intl.DateTimeFormat('en-CA', {
-    timeZone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hourCycle: 'h23',
-  });
-
-  const partsMap = {};
-  formatter.formatToParts(new Date(epochMs)).forEach((part) => {
-    if (part.type !== 'literal') {
-      partsMap[part.type] = Number(part.value);
-    }
-  });
-
-  const hour = partsMap.hour === 24 ? 0 : partsMap.hour;
-  return {
-    year: partsMap.year,
-    month: partsMap.month,
-    day: partsMap.day,
-    hour,
-    minute: partsMap.minute,
-    second: partsMap.second,
-    asUtcMs: Date.UTC(
-      partsMap.year,
-      partsMap.month - 1,
-      partsMap.day,
-      hour,
-      partsMap.minute,
-      partsMap.second
-    ),
-  };
-}
-
-function pad2(num) {
-  return String(num).padStart(2, '0');
-}
-
-export function getDefaultScheduleInputs(timeZone, nowMs = Date.now()) {
-  const safeTz = isValidTimezoneId(timeZone) ? normalizeTimezoneId(timeZone) : 'UTC';
-  // Default to 1 hour ahead, rounded up to the next 15-minute mark
-  const futureMs = nowMs + 60 * 60 * 1000;
-  const roundedMs = Math.ceil(futureMs / (15 * 60 * 1000)) * (15 * 60 * 1000);
-  const parts = getWallPartsInTimezone(roundedMs, safeTz);
-  return {
-    date: `${parts.year}-${pad2(parts.month)}-${pad2(parts.day)}`,
-    time: `${pad2(parts.hour)}:${pad2(parts.minute)}`,
-  };
-}
-
-export function resolveScheduledDateTime(dateStr, timeStr, timeZone, nowMs = Date.now()) {
-  if (!dateStr || typeof dateStr !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr.trim())) {
-    return { valid: false, error: 'Please select a valid date (YYYY-MM-DD).' };
-  }
-  if (!timeStr || typeof timeStr !== 'string' || !/^\d{2}:\d{2}(:\d{2})?$/.test(timeStr.trim())) {
-    return { valid: false, error: 'Please select a valid time (HH:MM).' };
-  }
-
-  const normalizedTz = normalizeTimezoneId(timeZone);
-  if (!isValidTimezoneId(normalizedTz)) {
-    return { valid: false, error: 'Please select a valid timezone.' };
-  }
-
-  const [year, month, day] = dateStr.trim().split('-').map(Number);
-  const timeParts = timeStr.trim().split(':').map(Number);
-  const hour = timeParts[0];
-  const minute = timeParts[1];
-  const second = timeParts[2] || 0;
-
-  if (
-    month < 1 || month > 12 ||
-    day < 1 || day > 31 ||
-    hour < 0 || hour > 23 ||
-    minute < 0 || minute > 59 ||
-    second < 0 || second > 59
-  ) {
-    return { valid: false, error: 'Selected date or time values are out of range.' };
-  }
-
-  // Verify calendar date validity (e.g., reject Feb 30 / Feb 31)
-  const calendarCheck = new Date(Date.UTC(year, month - 1, day));
-  if (
-    calendarCheck.getUTCFullYear() !== year ||
-    calendarCheck.getUTCMonth() !== month - 1 ||
-    calendarCheck.getUTCDate() !== day
-  ) {
-    return { valid: false, error: 'Selected calendar date is invalid.' };
-  }
-
-  const targetWallAsUtcMs = Date.UTC(year, month - 1, day, hour, minute, second);
-
-  // Two-pass timezone offset resolution to accurately handle DST boundaries
-  const offsetPass1 = getWallPartsInTimezone(targetWallAsUtcMs, normalizedTz).asUtcMs - targetWallAsUtcMs;
-  const candidateUtcMs = targetWallAsUtcMs - offsetPass1;
-  const offsetPass2 = getWallPartsInTimezone(candidateUtcMs, normalizedTz).asUtcMs - candidateUtcMs;
-  const resolvedUtcMs = targetWallAsUtcMs - offsetPass2;
-
-  const roundTrip = getWallPartsInTimezone(resolvedUtcMs, normalizedTz);
-  if (
-    roundTrip.year !== year ||
-    roundTrip.month !== month ||
-    roundTrip.day !== day ||
-    roundTrip.hour !== hour ||
-    roundTrip.minute !== minute
-  ) {
-    return {
-      valid: false,
-      error: 'Selected local time falls in a daylight-saving transition gap. Please pick another time.',
-    };
-  }
-
-  if (resolvedUtcMs <= nowMs) {
-    return { valid: false, error: 'Scheduled date and time must be in the future.' };
-  }
-
-  const offsetMinutes = Math.round((roundTrip.asUtcMs - resolvedUtcMs) / 60000);
-  let offsetSuffix = 'Z';
-  if (normalizedTz !== 'UTC' || offsetMinutes !== 0) {
-    const sign = offsetMinutes >= 0 ? '+' : '-';
-    const absMins = Math.abs(offsetMinutes);
-    const offH = pad2(Math.floor(absMins / 60));
-    const offM = pad2(absMins % 60);
-    offsetSuffix = `${sign}${offH}:${offM}`;
-  }
-
-  const scheduledAt = `${year}-${pad2(month)}-${pad2(day)}T${pad2(hour)}:${pad2(minute)}:${pad2(second)}${offsetSuffix}`;
-  const utcIso = new Date(resolvedUtcMs).toISOString().replace('.000Z', 'Z');
-
-  const dateFormatter = new Intl.DateTimeFormat('en-US', {
-    timeZone: normalizedTz,
-    weekday: 'short',
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-  });
-  const timeFormatter = new Intl.DateTimeFormat('en-US', {
-    timeZone: normalizedTz,
-    hour: 'numeric',
-    minute: '2-digit',
-    hour12: true,
-  });
-
-  const resolvedDateObj = new Date(resolvedUtcMs);
-  return {
-    valid: true,
-    scheduledAt,
-    scheduledTimezone: normalizedTz,
-    utcIso,
-    utcMs: resolvedUtcMs,
-    dateLabel: dateFormatter.format(resolvedDateObj),
-    timeLabel: timeFormatter.format(resolvedDateObj),
-  };
-}
-
-export function formatCampaignSchedule(scheduledAt, scheduledTimezone) {
-  if (!scheduledAt) return null;
-  const parsed = new Date(scheduledAt);
-  if (Number.isNaN(parsed.getTime())) {
-    return {
-      dateLabel: String(scheduledAt),
-      timeLabel: '',
-      timezoneLabel: scheduledTimezone || 'UTC',
-      utcIso: String(scheduledAt),
-    };
-  }
-
-  const displayTz = isValidTimezoneId(scheduledTimezone)
-    ? normalizeTimezoneId(scheduledTimezone)
-    : 'UTC';
-
-  const dateLabel = new Intl.DateTimeFormat('en-US', {
-    timeZone: displayTz,
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-  }).format(parsed);
-
-  const timeLabel = new Intl.DateTimeFormat('en-US', {
-    timeZone: displayTz,
-    hour: 'numeric',
-    minute: '2-digit',
-    hour12: true,
-  }).format(parsed);
-
-  return {
-    dateLabel,
-    timeLabel,
-    timezoneLabel: scheduledTimezone || displayTz,
-    utcIso: parsed.toISOString().replace('.000Z', 'Z'),
-  };
-}
-
-export function getCampaignStatusMeta(campaign) {
-  const rawStatus = (campaign?.status || 'draft').toLowerCase();
-  if (rawStatus === 'scheduled') {
-    return { label: 'Scheduled', badgeClass: 'bg-indigo-100 text-indigo-800' };
-  }
-  if (rawStatus === 'sending' || rawStatus === 'active') {
-    if (campaign?.cancelRequested) {
-      return { label: 'Sending (Stopping...)', badgeClass: 'bg-amber-100 text-amber-800' };
-    }
-    return { label: 'Sending', badgeClass: 'bg-blue-100 text-blue-700' };
-  }
-  if (rawStatus === 'completed') {
-    if (campaign?.partialFailure) {
-      return { label: 'Completed (Partial)', badgeClass: 'bg-amber-100 text-amber-800' };
-    }
-    return { label: 'Completed', badgeClass: 'bg-green-100 text-green-700' };
-  }
-  if (rawStatus === 'failed') {
-    return { label: 'Failed', badgeClass: 'bg-red-100 text-red-700' };
-  }
-  if (rawStatus === 'cancelled') {
-    return { label: 'Cancelled', badgeClass: 'bg-gray-200 text-gray-700' };
-  }
-  return { label: 'Draft', badgeClass: 'bg-gray-100 text-gray-700' };
-}
-
-export function getRecipientDeliveryMeta(deliveryRecord, campaignStatus) {
-  const deliveryStatus = (deliveryRecord?.status || '').toLowerCase();
-  if (deliveryStatus === 'sent') {
-    return { status: 'sent', label: 'Sent', badgeClass: 'bg-green-100 text-green-700' };
-  }
-  if (deliveryStatus === 'failed') {
-    return { status: 'failed', label: 'Failed', badgeClass: 'bg-red-100 text-red-700' };
-  }
-  const normalizedCampaignStatus = (campaignStatus || 'draft').toLowerCase();
-  if (normalizedCampaignStatus === 'failed') {
-    return { status: 'not_sent', label: 'Not Sent', badgeClass: 'bg-gray-200 text-gray-700' };
-  }
-  if (normalizedCampaignStatus === 'cancelled') {
-    return { status: 'cancelled', label: 'Not Sent (Cancelled)', badgeClass: 'bg-gray-200 text-gray-700' };
-  }
-  return { status: 'pending', label: 'Pending', badgeClass: 'bg-gray-100 text-gray-600' };
-}
-
-export function buildCampaignSnapshotMap(campaigns) {
-  const snap = new Map();
-  if (!Array.isArray(campaigns)) return snap;
-  campaigns.forEach((c) => {
-    if (c && c.id !== undefined && c.id !== null) {
-      snap.set(c.id, {
-        status: (c.status || 'draft').toLowerCase(),
-        sentCount: Number(c.stats?.sent ?? 0),
-      });
-    }
-  });
-  return snap;
-}
-
-export function shouldRefreshEmailsOnCampaignUpdate(prevSnapshotMap, nextCampaigns) {
-  if (!(prevSnapshotMap instanceof Map) || !Array.isArray(nextCampaigns)) {
-    return false;
-  }
-  for (const c of nextCampaigns) {
-    if (!c || c.id === undefined || c.id === null) continue;
-    const nextStatus = (c.status || 'draft').toLowerCase();
-    const nextSent = Number(c.stats?.sent ?? 0);
-    const prev = prevSnapshotMap.get(c.id);
-    if (!prev) {
-      if (nextStatus === 'completed' || nextSent > 0) {
-        return true;
-      }
-      continue;
-    }
-    const wasActive = prev.status === 'scheduled' || prev.status === 'sending';
-    if (wasActive && nextStatus === 'completed') {
-      return true;
-    }
-    if (nextSent > prev.sentCount) {
-      return true;
-    }
-  }
-  return false;
-}
-
-export function createCampaignRefreshController({
-  fetchCampaigns,
-  onApply,
-  onLoadingChange = () => {},
-  onError = () => {},
-  isMounted = () => true,
-}) {
-  let epoch = 0;
-  let activeRunnerPromise = null;
-  let queuedRequest = null;
-
-  const invalidate = () => {
-    epoch += 1;
-    return epoch;
-  };
-
-  const runLoop = async (initialSilent) => {
-    let currentSilent = initialSilent;
-    let loadingActive = false;
-
-    try {
-      while (isMounted()) {
-        if (!currentSilent && !loadingActive) {
-          loadingActive = true;
-          onLoadingChange(true);
-        }
-
-        const requestEpoch = epoch;
-        try {
-          const data = await fetchCampaigns();
-          if (!isMounted()) {
-            break;
-          }
-          if (requestEpoch === epoch && Array.isArray(data)) {
-            onApply(data);
-          }
-        } catch (err) {
-          if (isMounted()) {
-            onError(err);
-          }
-        }
-
-        if (!queuedRequest || !isMounted()) {
-          break;
-        }
-
-        const nextReq = queuedRequest;
-        queuedRequest = null;
-        if (currentSilent && !nextReq.silent && !loadingActive) {
-          loadingActive = true;
-          onLoadingChange(true);
-        }
-        currentSilent = nextReq.silent;
-      }
-    } finally {
-      activeRunnerPromise = null;
-      queuedRequest = null;
-      if (loadingActive && isMounted()) {
-        onLoadingChange(false);
-      }
-    }
-  };
-
-  const refresh = ({ silent = false, force = false } = {}) => {
-    if (!isMounted()) {
-      return Promise.resolve();
-    }
-
-    if (activeRunnerPromise) {
-      if (force) {
-        queuedRequest = {
-          silent: queuedRequest ? Boolean(queuedRequest.silent && silent) : Boolean(silent),
-        };
-      }
-      return activeRunnerPromise;
-    }
-
-    activeRunnerPromise = runLoop(Boolean(silent));
-    return activeRunnerPromise;
-  };
-
-  return {
-    refresh,
-    invalidate,
-    isInFlight: () => activeRunnerPromise !== null,
-  };
-}
-
-export async function executeCancelCampaignAction({
-  campaign,
-  currentActionType,
-  confirmFn,
-  requestFn,
-  invalidateRefresh,
-  applyCampaignUpdate,
-  setAction,
-  setNotice,
-  refreshCampaigns,
-}) {
-  if (!campaign || campaign.id === undefined || currentActionType) {
-    return { executed: false };
-  }
-
-  const isSending = campaign.status === 'sending';
-  const confirmPrompt = isSending
-    ? `"${campaign.name}" is currently sending. Request cancellation? Already-sent emails cannot be recalled, and sending will stop before the next recipient.`
-    : `Are you sure you want to cancel the scheduled campaign "${campaign.name}"? No emails will be sent.`;
-
-  if (!confirmFn(confirmPrompt)) {
-    return { executed: false, declined: true };
-  }
-
-  setAction({ id: campaign.id, type: 'cancelling' });
-  setNotice(null);
-
-  try {
-    const result = await requestFn(`/campaigns/${campaign.id}/cancel`, {
-      method: 'POST',
-    });
-
-    invalidateRefresh();
-
-    if (result && result.campaign) {
-      applyCampaignUpdate(result.campaign);
-    }
-
-    if (result && result.cancelRequested) {
-      setNotice({
-        type: 'info',
-        message:
-          result.message ||
-          'Cancellation requested; campaign will stop before sending the next recipient.',
-      });
-    } else {
-      setNotice({
-        type: 'success',
-        message: `Campaign "${campaign.name}" has been cancelled.`,
-      });
-    }
-
-    await refreshCampaigns({ silent: true, force: true });
-    return { executed: true, result };
-  } catch (error) {
-    invalidateRefresh();
-    let errMsg = (error && error.message) || 'Failed to cancel campaign.';
-    if (error && error.status === 404) {
-      errMsg = error.message || 'Campaign not found (it may have already been deleted).';
-    } else if (error && error.status === 409) {
-      errMsg = error.message || 'Campaign can no longer be cancelled because its status changed.';
-    }
-    setNotice({ type: 'error', message: errMsg });
-    await refreshCampaigns({ silent: true, force: true });
-    return { executed: true, error };
-  } finally {
-    setAction({ id: null, type: null });
-  }
-}
-
 // Campaign Creation Page
 export function CampaignCreationPage({
   onCreateCampaign,
@@ -755,23 +189,6 @@ export function CampaignCreationPage({
     [scheduledTimezone]
   );
 
-  const getUniqueRecipientEmails = (text) => {
-    const seen = new Set();
-    const result = [];
-    text
-      .split('\n')
-      .map(line => line.trim())
-      .filter(Boolean)
-      .forEach((emailLine) => {
-        const key = emailLine.toLowerCase();
-        if (!seen.has(key)) {
-          seen.add(key);
-          result.push(emailLine);
-        }
-      });
-    return result;
-  };
-
   const handleFileUpload = async (e) => {
     const file = e.target.files[0];
     if (file) {
@@ -786,57 +203,14 @@ export function CampaignCreationPage({
           body: formData,
         });
 
-        const nextRecords = { ...recipientRecords };
-        const uploadedEmails = [];
-
-        (data.recipients || []).forEach((item) => {
-          const record = typeof item === 'string'
-            ? {
-                email: item.trim(),
-                name: '',
-                company: '',
-                position: '',
-                industry: '',
-                location: '',
-              }
-            : {
-                email: (item.email || '').trim(),
-                name: (item.name || '').trim(),
-                company: (item.company || '').trim(),
-                position: (item.position || '').trim(),
-                industry: (item.industry || '').trim(),
-                location: (item.location || '').trim(),
-              };
-
-          if (!record.email) return;
-
-          const key = record.email.toLowerCase();
-          const existing = nextRecords[key] || {};
-          nextRecords[key] = {
-            email: record.email,
-            name: record.name || existing.name || '',
-            company: record.company || existing.company || '',
-            position: record.position || existing.position || '',
-            industry: record.industry || existing.industry || '',
-            location: record.location || existing.location || '',
-          };
-          uploadedEmails.push(record.email);
-        });
-
-        const existingEmails = getUniqueRecipientEmails(recipients);
-        const seen = new Set();
-        const mergedEmails = [];
-
-        [...existingEmails, ...uploadedEmails].forEach((emailAddr) => {
-          const key = emailAddr.toLowerCase();
-          if (!seen.has(key)) {
-            seen.add(key);
-            mergedEmails.push(nextRecords[key]?.email || emailAddr);
-          }
-        });
+        const { nextRecords, mergedText } = mergeUploadedRecipients(
+          recipients,
+          recipientRecords,
+          data.recipients
+        );
 
         setRecipientRecords(nextRecords);
-        setRecipients(mergedEmails.join('\n'));
+        setRecipients(mergedText);
         alert(`Successfully loaded ${data.count} recipients from file`);
       } catch (error) {
         console.error('Error uploading file:', error);
@@ -855,10 +229,10 @@ export function CampaignCreationPage({
       ? resolveScheduledDateTime(scheduleDate, scheduleTime, scheduledTimezone)
       : null;
 
-  const todayMinDate = React.useMemo(() => {
-    const parts = getWallPartsInTimezone(Date.now(), scheduledTimezone);
-    return `${parts.year}-${pad2(parts.month)}-${pad2(parts.day)}`;
-  }, [scheduledTimezone]);
+  const todayMinDate = React.useMemo(
+    () => getTodayDateInputInTimezone(scheduledTimezone),
+    [scheduledTimezone]
+  );
 
   const handleSelectDeliveryMode = (nextMode) => {
     setFormError('');
@@ -882,18 +256,7 @@ export function CampaignCreationPage({
       return;
     }
 
-    const structuredRecipients = uniqueEmails.map((emailLine) => {
-      const key = emailLine.toLowerCase();
-      const stored = recipientRecords[key];
-      return {
-        email: stored?.email || emailLine,
-        name: stored?.name || '',
-        company: stored?.company || '',
-        position: stored?.position || '',
-        industry: stored?.industry || '',
-        location: stored?.location || '',
-      };
-    });
+    const structuredRecipients = buildStructuredRecipients(uniqueEmails, recipientRecords);
 
     const payload = {
       name: trimmedName,
@@ -2191,20 +1554,15 @@ export default function MailCo() {
     setComposeAttachments(composeAttachments.filter((_, i) => i !== index));
   };
 
-  const folders = [
-    { id: 'inbox', name: 'Inbox', icon: Mail, count: emails.filter(e => e.folder === 'inbox').length },
-    { id: 'starred', name: 'Starred', icon: Star, count: emails.filter(e => e.starred).length },
-    { id: 'sent', name: 'Sent', icon: Send, count: emails.filter(e => e.folder === 'sent').length },
-    { id: 'drafts', name: 'Drafts', icon: FileText, count: emails.filter(e => e.folder === 'drafts').length },
-  ];
+  const folders = MAIL_FOLDER_DEFINITIONS.map((folderDef) => ({
+    ...folderDef,
+    count:
+      folderDef.id === 'starred'
+        ? emails.filter((e) => e.starred).length
+        : emails.filter((e) => e.folder === folderDef.id).length,
+  }));
 
-  const menuItems = [
-    { id: 'inbox', name: 'Inbox', icon: Mail, page: 'inbox' },
-    { id: 'profile', name: 'Profile & Resume', icon: Upload, page: 'profile' },
-    { id: 'campaigns', name: 'Campaigns', icon: Users, page: 'campaigns' },
-    { id: 'template', name: 'Edit Template', icon: FileText, page: 'template' },
-    { id: 'analytics', name: 'Analytics', icon: BarChart3, page: 'analytics' },
-  ];
+  const menuItems = MENU_ITEMS;
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -2584,15 +1942,6 @@ export default function MailCo() {
     }
   };
 
-  const matchesEmailIdentifier = (emailObj, targetId) => {
-    if (!emailObj || targetId === undefined || targetId === null) return false;
-    const targetStr = String(targetId);
-    return (
-      (emailObj.id !== undefined && emailObj.id !== null && String(emailObj.id) === targetStr) ||
-      (emailObj.gmail_id !== undefined && emailObj.gmail_id !== null && String(emailObj.gmail_id) === targetStr)
-    );
-  };
-
   const loadEmails = async () => {
     try {
       const data = await apiRequest('/emails?folder=all');
@@ -2740,25 +2089,7 @@ export default function MailCo() {
     setSelectedEmail(null);
   };
 
-  const getFilteredEmails = () => {
-    const byFolder = activeFolder === 'starred'
-      ? emails.filter(e => e.starred)
-      : emails.filter(e => e.folder === activeFolder);
-
-    const query = searchQuery.trim().toLowerCase();
-    if (!query) {
-      return byFolder;
-    }
-
-    return byFolder.filter(e =>
-      (e.subject || '').toLowerCase().includes(query) ||
-      (e.sender || '').toLowerCase().includes(query) ||
-      (e.email || '').toLowerCase().includes(query) ||
-      (e.body || '').toLowerCase().includes(query)
-    );
-  };
-
-  const filteredEmails = getFilteredEmails();
+  const filteredEmails = filterEmailsByFolderAndQuery(emails, activeFolder, searchQuery);
 
   // Render current page
   const renderPage = () => {
