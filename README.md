@@ -83,3 +83,42 @@ npm run dev
 ```
 
 The app will open at `http://localhost:3000`.
+
+---
+
+## 📁 Project Layout
+
+```text
+MAIL-CO/
+├── app.py                     # Thin Flask entry point & scheduler startup
+├── backend/
+│   ├── __init__.py            # create_app() factory & blueprint registration
+│   ├── config.py              # .env loading, runtime credentials & path constants
+│   ├── security.py            # Host/Origin checks, CSRF token & JSON error handlers
+│   ├── storage.py             # Thread-locked atomic JSON persistence
+│   ├── helpers.py             # UTC/IANA timezone, cell & header validation helpers
+│   ├── mailer.py              # Outbound Gmail SMTP SSL delivery
+│   ├── templates_engine.py    # Sandboxed Jinja2 environment & save-time validation
+│   ├── resume.py              # Single active PDF resume path & file helpers
+│   ├── recipients.py          # Recipient alias normalization & deduplication
+│   ├── gmail_service.py       # OAuth PKCE state store & Gmail v1 API client builder
+│   ├── campaigns/
+│   │   ├── service.py         # Per-recipient delivery records & campaign stats
+│   │   ├── sender.py          # Shared campaign send pipeline (execute_campaign_send)
+│   │   └── scheduler.py       # File lock, crash recovery & background scheduler loop
+│   └── routes/
+│       ├── campaigns.py       # /api/campaigns/* & /api/analytics
+│       ├── compose.py         # /api/email/send & /api/compose/*
+│       ├── emails.py          # /api/emails/* & /api/drafts/*
+│       ├── gmail.py           # /api/gmail/*
+│       ├── health.py          # /api/health
+│       ├── recipients.py      # /api/recipients/upload
+│       ├── resume.py          # /api/resume/*
+│       └── templates.py       # /api/template
+├── frontend.jsx               # React UI
+├── main.jsx                   # Vite frontend entry point
+├── email_template.txt         # User-editable Jinja2 outreach template
+├── requirements.txt           # Pinned backend runtime dependencies
+├── requirements-dev.txt       # Pinned test/lint dependencies (pytest, ruff, black)
+└── tests/                     # Isolated pytest suite (tmp_path + mocked SMTP/OAuth)
+```

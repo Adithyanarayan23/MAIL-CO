@@ -11,26 +11,63 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import app as app_module  # noqa: E402
+from backend import config as backend_config  # noqa: E402
 
 TRUSTED_ORIGIN = "http://localhost:3000"
+
+PATCHED_PATHS = {
+    "CAMPAIGNS_FILE": "campaigns.json",
+    "EMAILS_FILE": "emails.json",
+    "UPLOAD_FOLDER": "uploads",
+    "RESUME_FOLDER": "resumes",
+    "DRAFTS_FOLDER": "drafts",
+    "EMAIL_TEMPLATE_FILE": "email_template.txt",
+    "SCHEDULER_LOCK_FILE": "scheduler.lock",
+    "CLIENT_SECRETS_FILE": "client_secret.json",
+    "CREDENTIALS_FILE": "gmail_credentials.json",
+}
+
+
+def config_module():
+    """Return backend.config so tests patch the runtime configuration module."""
+    return backend_config
+
+
+def _loaded_modules():
+    return [
+        mod
+        for name, mod in list(sys.modules.items())
+        if mod is not None and (name == "app" or name.startswith("backend"))
+    ]
+
+
+def sym(name):
+    """Find a backend function/object by name across backend.* modules."""
+    for mod in [backend_config, *_loaded_modules()]:
+        if name in vars(mod):
+            return vars(mod)[name]
+    raise AttributeError(name)
+
+
+def owner(name):
+    """Return the module that defines `name` (so tests patch the real lookup location)."""
+    obj = sym(name)
+    mod_name = getattr(obj, "__module__", None)
+    if callable(obj) and mod_name in sys.modules:
+        return sys.modules[mod_name]
+    return backend_config
 
 
 @pytest.fixture(autouse=True)
 def isolated_paths(tmp_path, monkeypatch):
-    """Redirect all persistent paths so tests never touch real user data."""
+    """Redirect all persistent paths on backend.config so tests never touch real user data."""
     for folder in ("uploads", "resumes", "drafts"):
         (tmp_path / folder).mkdir()
     template = tmp_path / "email_template.txt"
     template.write_text("Subject: Hello {{ name }}\n\nBody for {{ company }}", encoding="utf-8")
-    monkeypatch.setattr(app_module, "CAMPAIGNS_FILE", str(tmp_path / "campaigns.json"))
-    monkeypatch.setattr(app_module, "EMAILS_FILE", str(tmp_path / "emails.json"))
-    monkeypatch.setattr(app_module, "UPLOAD_FOLDER", str(tmp_path / "uploads"))
-    monkeypatch.setattr(app_module, "RESUME_FOLDER", str(tmp_path / "resumes"))
-    monkeypatch.setattr(app_module, "DRAFTS_FOLDER", str(tmp_path / "drafts"))
-    monkeypatch.setattr(app_module, "EMAIL_TEMPLATE_FILE", str(template))
-    monkeypatch.setattr(app_module, "SCHEDULER_LOCK_FILE", str(tmp_path / "scheduler.lock"))
-    monkeypatch.setattr(app_module, "CLIENT_SECRETS_FILE", str(tmp_path / "client_secret.json"))
-    monkeypatch.setattr(app_module, "CREDENTIALS_FILE", str(tmp_path / "gmail_credentials.json"))
+    for attr, filename in PATCHED_PATHS.items():
+        monkeypatch.setattr(backend_config, attr, str(tmp_path / filename))
+    monkeypatch.setattr(backend_config, "TESTING", True)
     app_module.app.config["TESTING"] = True
     yield tmp_path
 

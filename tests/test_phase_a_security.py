@@ -6,11 +6,15 @@ import time
 from pathlib import Path
 from unittest import mock
 
-import app as app_module
-
-from conftest import TRUSTED_ORIGIN
+from conftest import TRUSTED_ORIGIN, owner, sym
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def _backend_trees():
+    """Parse app.py plus every module in the backend/ package."""
+    files = [ROOT / "app.py", *sorted((ROOT / "backend").rglob("*.py"))]
+    return [ast.parse(f.read_text(encoding="utf-8")) for f in files if f.exists()]
 
 
 # --- Host / Origin / CSRF -------------------------------------------------------------
@@ -25,12 +29,10 @@ def test_session_requires_trusted_origin_or_referer(client):
     assert client.get("/api/session").status_code == 403
     bad = client.get("/api/session", headers={"Origin": "http://evil.example"})
     assert bad.status_code == 403
-    by_referer = client.get(
-        "/api/session", headers={"Referer": "http://localhost:3000/campaigns"}
-    )
+    by_referer = client.get("/api/session", headers={"Referer": "http://localhost:3000/campaigns"})
     assert by_referer.status_code == 200
     assert by_referer.headers["Cache-Control"] == "no-store"
-    assert by_referer.get_json()["token"] == app_module.SESSION_CSRF_TOKEN
+    assert by_referer.get_json()["token"] == sym("SESSION_CSRF_TOKEN")
 
 
 def test_post_without_token_rejected(client):
@@ -44,7 +46,9 @@ def test_post_with_bad_origin_rejected(client, csrf_headers):
 
 
 def test_post_with_token_accepted(client, csrf_headers):
-    resp = client.post("/api/template", json={"content": "Subject: Hi\n\nBody"}, headers=csrf_headers)
+    resp = client.post(
+        "/api/template", json={"content": "Subject: Hi\n\nBody"}, headers=csrf_headers
+    )
     assert resp.status_code == 200
 
 
@@ -63,14 +67,15 @@ def test_options_preflight_skips_csrf(client):
 
 
 def test_scheduler_calls_execute_campaign_send_directly():
-    source = (ROOT / "app.py").read_text(encoding="utf-8")
-    tree = ast.parse(source)
     tick = next(
-        n for n in ast.walk(tree)
+        n
+        for tree in _backend_trees()
+        for n in ast.walk(tree)
         if isinstance(n, ast.FunctionDef) and n.name == "run_scheduler_tick_once"
     )
     called = {
-        c.func.id for c in ast.walk(tick)
+        c.func.id
+        for c in ast.walk(tick)
         if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)
     }
     assert "execute_campaign_send" in called
@@ -94,7 +99,7 @@ def test_template_sandbox_violation_rejected(client, csrf_headers):
 
 
 def test_sandbox_keeps_default_undefined():
-    tpl = app_module._SANDBOXED_JINJA_ENV.from_string("Hi {{ name }}!{{ name|default('X', true) }}")
+    tpl = sym("_SANDBOXED_JINJA_ENV").from_string("Hi {{ name }}!{{ name|default('X', true) }}")
     assert tpl.render() == "Hi !X"
 
 
@@ -102,11 +107,11 @@ def test_sandbox_keeps_default_undefined():
 
 
 def test_sanitize_header_text_replaces_crlf_with_space():
-    assert app_module._sanitize_header_text("a\r\nBcc: x\ny  z") == "a Bcc: x y z"
+    assert sym("_sanitize_header_text")("a\r\nBcc: x\ny  z") == "a Bcc: x y z"
 
 
 def test_recipient_fields_sanitized():
-    rec = app_module._normalize_recipient_entry(
+    rec = sym("_normalize_recipient_entry")(
         {"email": "a@b.co", "name": "Al\r\nBcc: e@x.co", "company": "Co\nInc"}
     )
     assert rec["name"] == "Al Bcc: e@x.co"
@@ -115,10 +120,12 @@ def test_recipient_fields_sanitized():
 
 def test_send_email_smtp_sanitizes_subject(monkeypatch):
     monkeypatch.setattr(
-        app_module, "_get_smtp_credentials", lambda *a, **k: ("me@x.co", "pw", "Me")
+        owner("_get_smtp_credentials"),
+        "_get_smtp_credentials",
+        lambda *a, **k: ("me@x.co", "pw", "Me"),
     )
-    with mock.patch.object(app_module.smtplib, "SMTP_SSL") as smtp:
-        app_module.send_email_smtp("to@x.co", "Hi\r\nBcc: e@x.co", "body")
+    with mock.patch("smtplib.SMTP_SSL") as smtp:
+        sym("send_email_smtp")("to@x.co", "Hi\r\nBcc: e@x.co", "body")
         raw = smtp.return_value.__enter__.return_value.sendmail.call_args[0][2]
     assert "Subject: Hi Bcc: e@x.co" in raw
     assert "\nBcc:" not in raw
@@ -130,7 +137,9 @@ def test_send_email_smtp_sanitizes_subject(monkeypatch):
 def test_xls_upload_rejected(client, csrf_headers):
     data = {"file": (io.BytesIO(b"x"), "list.xls")}
     resp = client.post(
-        "/api/recipients/upload", data=data, headers=csrf_headers,
+        "/api/recipients/upload",
+        data=data,
+        headers=csrf_headers,
         content_type="multipart/form-data",
     )
     assert resp.status_code == 400
@@ -140,7 +149,7 @@ def test_xls_upload_rejected(client, csrf_headers):
 
 
 def test_scopes_minimal():
-    assert app_module.SCOPES == ["https://www.googleapis.com/auth/gmail.modify"]
+    assert sym("SCOPES") == ["https://www.googleapis.com/auth/gmail.modify"]
 
 
 def test_callback_rejects_unknown_state(client):
@@ -150,10 +159,10 @@ def test_callback_rejects_unknown_state(client):
 
 def test_callback_restores_code_verifier(client, isolated_paths):
     (isolated_paths / "client_secret.json").write_text("{}", encoding="utf-8")
-    app_module._store_oauth_state("s1", "verifier-123", "http://localhost:5001/api/gmail/callback")
+    sym("_store_oauth_state")("s1", "verifier-123", "http://localhost:5001/api/gmail/callback")
     flow = mock.MagicMock()
     flow.credentials.to_json.return_value = "{}"
-    with mock.patch.object(app_module.Flow, "from_client_secrets_file", return_value=flow):
+    with mock.patch("google_auth_oauthlib.flow.Flow.from_client_secrets_file", return_value=flow):
         resp = client.get("/api/gmail/callback?code=abc&state=s1")
     assert resp.status_code == 200
     assert flow.code_verifier == "verifier-123"
@@ -163,21 +172,22 @@ def test_callback_restores_code_verifier(client, isolated_paths):
 
 
 def test_expired_state_rejected(monkeypatch):
-    app_module._store_oauth_state("old", "v", "r")
+    sym("_store_oauth_state")("old", "v", "r")
     real = time.time()
-    monkeypatch.setattr(app_module.time, "time", lambda: real + 10_000)
-    assert app_module._consume_oauth_state("old") is None
+    monkeypatch.setattr("time.time", lambda: real + 10_000)
+    assert sym("_consume_oauth_state")("old") is None
 
 
 # --- Static code-quality checks ---------------------------------------------------------
 
 
 def test_no_print_or_bare_except():
-    tree = ast.parse((ROOT / "app.py").read_text(encoding="utf-8"))
+    nodes = [n for tree in _backend_trees() for n in ast.walk(tree)]
     prints = [
-        n for n in ast.walk(tree)
+        n
+        for n in nodes
         if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "print"
     ]
-    bare = [n for n in ast.walk(tree) if isinstance(n, ast.ExceptHandler) and n.type is None]
+    bare = [n for n in nodes if isinstance(n, ast.ExceptHandler) and n.type is None]
     assert not prints
     assert not bare

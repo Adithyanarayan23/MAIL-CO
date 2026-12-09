@@ -1,0 +1,189 @@
+"""Runtime configuration: .env loading, SMTP credential resolution, paths and constants.
+
+Other modules must read values at call time via `from backend import config` and
+`config.NAME` so test monkeypatching and .env edits take effect.
+"""
+
+import os
+from typing import Any
+
+from dotenv import dotenv_values, load_dotenv
+
+# Load environment variables
+load_dotenv()
+
+# Email configuration
+SENDER_EMAIL = os.getenv("SENDER_EMAIL")
+APP_PASSWORD = os.getenv("APP_PASSWORD")
+SENDER_NAME = os.getenv("SENDER_NAME", "Adithya Narayan")
+# Snapshot import-time values so _get_smtp_credentials() can distinguish intentional
+# runtime monkeypatches in unit tests from unmodified import-time defaults.
+_IMPORT_TIME_SENDER_EMAIL = SENDER_EMAIL
+_IMPORT_TIME_APP_PASSWORD = APP_PASSWORD
+_IMPORT_TIME_SENDER_NAME = SENDER_NAME
+
+
+def _get_smtp_credentials(
+    default_sender_name: str = "Adithya Narayan",
+) -> tuple[str | None, str | None, str]:
+    """Retrieve SMTP credentials dynamically from .env or environment while honoring runtime
+    overrides.
+
+    Responsibilities:
+        - Detect in-memory test overrides by comparing globals against import-time snapshots.
+        - Re-read .env and os.environ on demand so users can configure credentials without
+            restarting Flask.
+
+    Args:
+        default_sender_name: Fallback display name when SENDER_NAME is unset.
+
+    Returns:
+        Tuple of (sender_email_or_none, app_password_or_none, resolved_sender_name).
+    """
+    env_file_vals = dotenv_values(".env") if os.path.exists(".env") else {}
+
+    if SENDER_EMAIL != _IMPORT_TIME_SENDER_EMAIL:
+        sender_email = SENDER_EMAIL
+    else:
+        sender_email = (
+            env_file_vals.get("SENDER_EMAIL") or os.getenv("SENDER_EMAIL") or SENDER_EMAIL
+        )
+
+    if APP_PASSWORD != _IMPORT_TIME_APP_PASSWORD:
+        app_password = APP_PASSWORD
+    else:
+        app_password = (
+            env_file_vals.get("APP_PASSWORD") or os.getenv("APP_PASSWORD") or APP_PASSWORD
+        )
+
+    if SENDER_NAME != _IMPORT_TIME_SENDER_NAME:
+        sender_name = SENDER_NAME
+    else:
+        sender_name = (
+            env_file_vals.get("SENDER_NAME") or os.getenv("SENDER_NAME") or default_sender_name
+        )
+
+    return (
+        (sender_email or "").strip() or None,
+        (app_password or "").strip() or None,
+        (sender_name or "").strip() or default_sender_name,
+    )
+
+
+def _parse_non_negative_int(raw_value: Any, default: int = 3600) -> int:
+    """Safely parse a non-negative integer configuration value, falling back to default on
+    invalid input.
+
+    Explicitly rejects booleans because bool is a subclass of int in Python (int(True) == 1).
+    """
+    if raw_value is None or isinstance(raw_value, bool):
+        return default
+    try:
+        parsed = int(str(raw_value).strip())
+        return parsed if parsed >= 0 else default
+    except (ValueError, TypeError):
+        return default
+
+
+# Scheduled campaign misfire handling configuration:
+# Scheduled campaigns overdue within SCHEDULE_MISFIRE_GRACE_SECONDS (default 3600s / 1 hour)
+# execute normally;
+# campaigns overdue beyond this grace window are marked 'failed' rather than unexpectedly sending
+# hours late.
+SCHEDULE_MISFIRE_GRACE_SECONDS = _parse_non_negative_int(
+    os.getenv("SCHEDULE_MISFIRE_GRACE_SECONDS"),
+    default=3600,
+)
+_IMPORT_TIME_MISFIRE_GRACE_SECONDS = SCHEDULE_MISFIRE_GRACE_SECONDS
+
+
+def _get_misfire_grace_seconds() -> int:
+    """Resolve SCHEDULE_MISFIRE_GRACE_SECONDS safely from runtime overrides, os.environ, or .env."""
+    if SCHEDULE_MISFIRE_GRACE_SECONDS != _IMPORT_TIME_MISFIRE_GRACE_SECONDS:
+        return _parse_non_negative_int(SCHEDULE_MISFIRE_GRACE_SECONDS, default=3600)
+    env_val = os.getenv("SCHEDULE_MISFIRE_GRACE_SECONDS")
+    if env_val is not None and str(env_val).strip() != "":
+        return _parse_non_negative_int(env_val, default=3600)
+    if os.path.exists(".env"):
+        dotenv_val = dotenv_values(".env").get("SCHEDULE_MISFIRE_GRACE_SECONDS")
+        if dotenv_val is not None and str(dotenv_val).strip() != "":
+            return _parse_non_negative_int(dotenv_val, default=3600)
+    return _parse_non_negative_int(SCHEDULE_MISFIRE_GRACE_SECONDS, default=3600)
+
+
+# Storage paths and scheduler interval constants
+UPLOAD_FOLDER = "uploads"
+RESUME_FOLDER = "resumes"
+CAMPAIGNS_FILE = "campaigns.json"
+EMAILS_FILE = "emails.json"
+EMAIL_TEMPLATE_FILE = "email_template.txt"
+SCHEDULER_LOCK_FILE = "scheduler.lock"
+SCHEDULER_POLL_INTERVAL_SECONDS = 5
+DRAFTS_FOLDER = "drafts"
+
+# Email sending throttle configuration
+DELAY_SECONDS_MIN = 4
+DELAY_SECONDS_MAX = 8
+BATCH_SIZE = 100
+BATCH_BREAK_SECONDS = 300
+
+# Gmail API OAuth scopes and credential file paths
+# gmail.modify covers getProfile, messages.list/get and label changes (STARRED/UNREAD).
+# Outbound mail uses SMTP, so gmail.send is not required.
+SCOPES = ["https://www.googleapis.com/auth/gmail.modify"]
+CLIENT_SECRETS_FILE = "client_secret.json"  # User needs to create this from Google Cloud Console
+CREDENTIALS_FILE = "gmail_credentials.json"
+
+# Canonical header alias mapping for CSV/Excel recipient imports
+RECIPIENT_HEADER_ALIASES = {
+    "email": [
+        "email",
+        "email address",
+        "e-mail",
+        "e-mail address",
+        "mail",
+        "recipient email",
+        "contact email",
+    ],
+    "name": [
+        "name",
+        "full name",
+        "recruiter name",
+        "contact name",
+        "recipient name",
+        "person",
+    ],
+    "company": [
+        "company",
+        "company name",
+        "organization",
+        "organisation",
+        "employer",
+        "firm",
+    ],
+    "position": [
+        "position",
+        "role",
+        "job title",
+        "title",
+        "target role",
+        "designation",
+    ],
+    "industry": [
+        "industry",
+        "sector",
+        "domain",
+        "vertical",
+    ],
+    "location": [
+        "location",
+        "city",
+        "country",
+        "address",
+        "region",
+        "office",
+    ],
+}
+
+# Set by the test-suite to keep the scheduler from starting.
+TESTING = False
