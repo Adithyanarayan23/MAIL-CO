@@ -3,23 +3,22 @@
 // ============================================================
 // PURPOSE:
 // Renders the primary mailbox workspace, switching cleanly
-// between a selected email (EmailViewPage) and the Gmail sync
-// header, mail search input, and EmailListView without adding
-// extra DOM wrapper elements that would alter flex layout.
+// between a selected email (EmailViewPage) and the InboxToolbar
+// + EmailListView without adding extra DOM wrapper elements
+// that would alter parent flex layout.
 //
 // RESPONSIBILITIES:
 // - Display EmailViewPage when an email is currently selected
-// - Display Gmail OAuth connection status / Connect Gmail action
-// - Trigger manual Gmail inbox synchronization (Sync Emails)
-// - Bind search query input and delegate row rendering to EmailListView
+// - Delegate Gmail OAuth/sync controls and mail search to InboxToolbar
+// - Delegate folder toolbar and email rows to EmailListView
 // ============================================================
 
 // SECTION 01: Imports
 
 import React from 'react';
-import { RefreshCw, Search } from 'lucide-react';
 
 import { EmailListView } from '../components/emails/EmailListView.jsx';
+import { InboxToolbar } from '../components/emails/InboxToolbar.jsx';
 import { EmailViewPage } from './EmailViewPage.jsx';
 
 // SECTION 02: Component Definition
@@ -27,7 +26,7 @@ import { EmailViewPage } from './EmailViewPage.jsx';
 /**
  * Primary mailbox page rendered when `currentPage === 'inbox'`.
  *
- * Returns a React Fragment around the header and `EmailListView` so direct
+ * Returns a React Fragment around `InboxToolbar` and `EmailListView` so direct
  * flex children inside MailCo's `<div className="flex-1 flex flex-col">`
  * remain structurally identical to the pre-extraction layout.
  *
@@ -79,40 +78,15 @@ export function InboxPage({
 
   return (
     <>
-      <div className="border-b border-gray-200 p-4">
-        <div className="flex items-center gap-4 mb-4">
-          {!gmailConnected ? (
-            <button
-              onClick={onConnectGmail}
-              className="bg-green-600 hover:bg-green-700 text-white px-4 py-2 rounded text-sm font-medium"
-            >
-              Connect Gmail
-            </button>
-          ) : (
-            <>
-              <div className="text-sm text-gray-600">Connected: {gmailEmail}</div>
-              <button
-                onClick={onSyncEmails}
-                disabled={syncing}
-                className="bg-blue-600 hover:bg-blue-700 disabled:bg-gray-400 text-white px-4 py-2 rounded text-sm font-medium flex items-center gap-2"
-              >
-                <RefreshCw className={`w-4 h-4 ${syncing ? 'animate-spin' : ''}`} />
-                {syncing ? 'Syncing...' : 'Sync Emails'}
-              </button>
-            </>
-          )}
-        </div>
-        <div className="flex-1 flex items-center bg-gray-100 rounded-lg px-4 py-2">
-          <Search className="w-5 h-5 text-gray-600 mr-3" />
-          <input
-            type="text"
-            placeholder="Search mail"
-            value={searchQuery}
-            onChange={(e) => onSearchQueryChange(e.target.value)}
-            className="flex-1 bg-transparent outline-none text-gray-700"
-          />
-        </div>
-      </div>
+      <InboxToolbar
+        gmailConnected={gmailConnected}
+        gmailEmail={gmailEmail}
+        syncing={syncing}
+        onConnectGmail={onConnectGmail}
+        onSyncEmails={onSyncEmails}
+        searchQuery={searchQuery}
+        onSearchQueryChange={onSearchQueryChange}
+      />
       <EmailListView
         filteredEmails={filteredEmails}
         activeFolder={activeFolder}

@@ -4,7 +4,7 @@
 
 `frontend/` houses the modularized React source modules for MAIL-CO, separating API transport, concurrency-safe refresh orchestration, static configuration constants, pure domain utilities, reusable UI components, and top-level page views.
 
-## 2. Current Transitional Architecture (Subphases A & B Complete)
+## 2. Current Transitional Architecture (Subphases A, B & C Complete)
 
 The frontend modularization is executing incrementally across six gated subphases (`A` through `F`):
 
@@ -14,13 +14,16 @@ The frontend modularization is executing incrementally across six gated subphase
   - `frontend/utils/` — DST-safe timezone math, campaign/recipient status mapping, email filtering, and recipient deduplication/merging helpers.
 - **Subphase B — Page Component Extraction (Completed)**
   - `frontend/pages/` — all 8 top-level page views (`ProfilePage`, `CampaignCreationPage`, `CampaignsPage`, `CampaignDetailPage` / `CampaignDetailView`, `TemplatePage`, `AnalyticsPage`, `EmailViewPage`, `InboxPage`).
-  - `frontend/components/` — minimal shared prerequisites (`campaigns/CampaignNoticeBanner.jsx`, `emails/EmailListView.jsx`) extracted unchanged so pages have zero circular imports back to `frontend.jsx`.
-- **Subphase C — Shared Component Extraction (Pending)** *(Sidebar, ComposeModal, shared campaign/email subcomponents)*
+- **Subphase C — Shared Component Extraction (Completed)**
+  - `frontend/components/common/` — `StatusBadge.jsx`
+  - `frontend/components/layout/` — `Sidebar.jsx`
+  - `frontend/components/campaigns/` — `CampaignNoticeBanner.jsx`, `CampaignStatsGrid.jsx`, `CampaignCard.jsx`
+  - `frontend/components/emails/` — `InboxToolbar.jsx`, `EmailListView.jsx`, `ComposeModal.jsx`
 - **Subphase D — State Management and Hook Extraction (Pending)**
 - **Subphase E — Application Entry-Point Restructuring & Monolith Removal (Pending)**
 - **Subphase F — Architecture Documentation & Full Verification (Pending)**
 
-During this transitional stage, root `main.jsx` and root `frontend.jsx` remain the active Vite entry points. `frontend.jsx` now contains only the `MailCo` state/layout coordinator plus transitional re-exports for backward compatibility, with zero duplicated page or utility implementations.
+During this transitional stage, root `main.jsx` and root `frontend.jsx` remain the active Vite entry points. `frontend.jsx` now holds only the `MailCo` state/effects/handlers coordinator and composes `<Sidebar />`, `<ComposeModal />`, and the 8 page components with zero inline page/layout markup duplication.
 
 ## 3. Directory Map & Dependencies
 
@@ -43,20 +46,28 @@ frontend/
 │   └── recipientHelpers.js               # Depends on: none
 ├── components/
 │   ├── README.md
+│   ├── common/
+│   │   └── StatusBadge.jsx               # Depends on: react
+│   ├── layout/
+│   │   └── Sidebar.jsx                   # Depends on: react, lucide-react
 │   ├── campaigns/
-│   │   └── CampaignNoticeBanner.jsx      # Depends on: react, lucide-react
+│   │   ├── CampaignNoticeBanner.jsx      # Depends on: react, lucide-react
+│   │   ├── CampaignStatsGrid.jsx         # Depends on: react
+│   │   └── CampaignCard.jsx              # Depends on: common/StatusBadge, ./CampaignStatsGrid, utils/{campaignStatus,dateTime}
 │   └── emails/
-│       └── EmailListView.jsx             # Depends on: react, lucide-react
+│       ├── InboxToolbar.jsx              # Depends on: react, lucide-react
+│       ├── EmailListView.jsx             # Depends on: react, lucide-react
+│       └── ComposeModal.jsx              # Depends on: react, lucide-react
 └── pages/
     ├── README.md
     ├── ProfilePage.jsx                   # Depends on: react, lucide-react
     ├── CampaignCreationPage.jsx          # Depends on: services/api, utils/{dateTime,recipientHelpers}
-    ├── CampaignsPage.jsx                 # Depends on: components/campaigns/CampaignNoticeBanner, utils/{campaignStatus,dateTime}
-    ├── CampaignDetailPage.jsx            # Depends on: components/campaigns/CampaignNoticeBanner, utils/{campaignStatus,dateTime}
+    ├── CampaignsPage.jsx                 # Depends on: components/campaigns/{CampaignCard,CampaignNoticeBanner}
+    ├── CampaignDetailPage.jsx            # Depends on: components/campaigns/{CampaignNoticeBanner,CampaignStatsGrid}, components/common/StatusBadge, utils/{campaignStatus,dateTime}
     ├── TemplatePage.jsx                  # Depends on: services/api
     ├── AnalyticsPage.jsx                 # Depends on: services/api
     ├── EmailViewPage.jsx                 # Depends on: react, lucide-react
-    └── InboxPage.jsx                     # Depends on: ./EmailViewPage, components/emails/EmailListView
+    └── InboxPage.jsx                     # Depends on: ./EmailViewPage, components/emails/{InboxToolbar,EmailListView}
 ```
 
 The dependency graph is strictly acyclic (`frontend.jsx -> pages -> components -> services/utils -> constants`).
@@ -81,4 +92,4 @@ npm run build
 ## 5. Extending Safely
 
 - Keep all HTTP `fetch()` calls centralized inside `frontend/services/api.js` so `X-MailCo-Token` acquisition, caching, and `403` token-rotation retry apply uniformly.
-- Pages in `frontend/pages/` must never import from root `frontend.jsx`; shared UI elements belong in `frontend/components/` and pure helpers belong in `frontend/utils/`.
+- Components in `frontend/components/` must remain prop-driven and must never import from `frontend/pages/` or root `frontend.jsx`.

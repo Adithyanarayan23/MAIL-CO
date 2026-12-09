@@ -289,4 +289,156 @@ assert.equal(typeof CampaignCreationPage, 'function');
 assert.equal(typeof CampaignsPage, 'function');
 console.log('PASS [7. MailCo Root Shell SSR]: Sidebar navigation and default InboxPage render cleanly');
 
-console.log('\nALL EXTRACTED PAGE COMPONENT SSR & DEPENDENCY TESTS PASSED!');
+// 9. Bundle and SSR-verify Subphase C shared components (ComposeModal, StatusBadge, CampaignStatsGrid)
+const tmpCompEntry = path.join(os.tmpdir(), `.tmp_mailco_comp_entry_${process.pid}_${Date.now()}.jsx`);
+const tmpCompBundle = path.join(os.tmpdir(), `.tmp_mailco_comp_bundle_${process.pid}_${Date.now()}.mjs`);
+fs.writeFileSync(
+  tmpCompEntry,
+  [
+    `export { StatusBadge } from ${JSON.stringify(path.join(FRONTEND_DIR, 'components', 'common', 'StatusBadge.jsx'))};`,
+    `export { CampaignStatsGrid } from ${JSON.stringify(path.join(FRONTEND_DIR, 'components', 'campaigns', 'CampaignStatsGrid.jsx'))};`,
+    `export { ComposeModal } from ${JSON.stringify(path.join(FRONTEND_DIR, 'components', 'emails', 'ComposeModal.jsx'))};`,
+  ].join('\n'),
+  'utf8'
+);
+
+let compMod;
+try {
+  await esbuild.build({
+    entryPoints: [tmpCompEntry],
+    outfile: tmpCompBundle,
+    bundle: true,
+    format: 'esm',
+    platform: 'node',
+    nodePaths: [path.join(REPO_ROOT, 'node_modules')],
+    plugins: [
+      {
+        name: 'pin-workspace-react-singleton',
+        setup(build) {
+          build.onResolve({ filter: /^react$/ }, () => ({ path: reactUrl, external: true }));
+        },
+      },
+    ],
+  });
+  compMod = await import(pathToFileURL(tmpCompBundle).href);
+} finally {
+  fs.rmSync(tmpCompEntry, { force: true });
+  fs.rmSync(tmpCompBundle, { force: true });
+}
+
+const badgeMdHtml = ReactDOMServer.renderToStaticMarkup(
+  React.createElement(compMod.StatusBadge, {
+    label: 'Scheduled',
+    badgeClass: 'bg-indigo-100 text-indigo-800',
+  })
+);
+assert.equal(
+  badgeMdHtml,
+  '<span class="px-3 py-1 text-sm rounded-full font-medium bg-indigo-100 text-indigo-800">Scheduled</span>'
+);
+
+const badgeSmHtml = ReactDOMServer.renderToStaticMarkup(
+  React.createElement(compMod.StatusBadge, {
+    label: 'Not Sent',
+    badgeClass: 'bg-gray-200 text-gray-700',
+    size: 'sm',
+    className: 'flex-shrink-0',
+  })
+);
+assert.equal(
+  badgeSmHtml,
+  '<span class="px-2.5 py-0.5 text-xs rounded-full font-medium flex-shrink-0 bg-gray-200 text-gray-700">Not Sent</span>'
+);
+
+const statsHtml = ReactDOMServer.renderToStaticMarkup(
+  React.createElement(compMod.CampaignStatsGrid, {
+    totalCount: 10,
+    sentCount: 7,
+    failedCount: 1,
+    openedCount: 3,
+    repliedCount: 2,
+    className: 'mb-4',
+  })
+);
+assert.ok(statsHtml.includes('>10</p>') && statsHtml.includes('>7</p>') && statsHtml.includes('mb-4'));
+
+// Closed ComposeModal renders empty string
+assert.equal(
+  ReactDOMServer.renderToStaticMarkup(
+    React.createElement(compMod.ComposeModal, {
+      isOpen: false,
+      minimized: false,
+      onToggleMinimize: () => {},
+      onClose: () => {},
+      to: '',
+      onToChange: () => {},
+      subject: '',
+      onSubjectChange: () => {},
+      body: '',
+      onBodyChange: () => {},
+      attachments: [],
+      fileInputRef: { current: null },
+      onAttachmentClick: () => {},
+      onFileChange: () => {},
+      onRemoveAttachment: () => {},
+      onSend: () => {},
+      sending: false,
+    })
+  ),
+  ''
+);
+
+// Expanded ComposeModal renders form fields, attachment chip, and Send button
+const composeOpenHtml = ReactDOMServer.renderToStaticMarkup(
+  React.createElement(compMod.ComposeModal, {
+    isOpen: true,
+    minimized: false,
+    onToggleMinimize: () => {},
+    onClose: () => {},
+    to: 'recruiter@stripe.com',
+    onToChange: () => {},
+    subject: 'SWE Intern Inquiry',
+    onSubjectChange: () => {},
+    body: 'Hello team',
+    onBodyChange: () => {},
+    attachments: [{ name: 'Portfolio.pdf' }],
+    fileInputRef: { current: null },
+    onAttachmentClick: () => {},
+    onFileChange: () => {},
+    onRemoveAttachment: () => {},
+    onSend: () => {},
+    sending: false,
+  })
+);
+assert.ok(composeOpenHtml.includes('New Message'));
+assert.ok(composeOpenHtml.includes('value="recruiter@stripe.com"'));
+assert.ok(composeOpenHtml.includes('value="SWE Intern Inquiry"'));
+assert.ok(composeOpenHtml.includes('Portfolio.pdf'));
+
+// Minimized ComposeModal renders title bar only (hides inputs)
+const composeMinHtml = ReactDOMServer.renderToStaticMarkup(
+  React.createElement(compMod.ComposeModal, {
+    isOpen: true,
+    minimized: true,
+    onToggleMinimize: () => {},
+    onClose: () => {},
+    to: 'recruiter@stripe.com',
+    onToChange: () => {},
+    subject: 'SWE Intern Inquiry',
+    onSubjectChange: () => {},
+    body: 'Hello team',
+    onBodyChange: () => {},
+    attachments: [],
+    fileInputRef: { current: null },
+    onAttachmentClick: () => {},
+    onFileChange: () => {},
+    onRemoveAttachment: () => {},
+    onSend: () => {},
+    sending: false,
+  })
+);
+assert.ok(composeMinHtml.includes('New Message'));
+assert.ok(!composeMinHtml.includes('placeholder="Recipients"'));
+console.log('PASS [8. Shared Components SSR]: StatusBadge (md/sm), CampaignStatsGrid, and ComposeModal (closed/open/minimized) verified');
+
+console.log('\nALL EXTRACTED PAGE & SHARED COMPONENT SSR TESTS PASSED!');

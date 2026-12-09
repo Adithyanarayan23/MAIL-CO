@@ -75,8 +75,14 @@ const expectedExtractedModules = [
   ['AnalyticsPage', path.join(FRONTEND_DIR, 'pages', 'AnalyticsPage.jsx')],
   ['EmailViewPage', path.join(FRONTEND_DIR, 'pages', 'EmailViewPage.jsx')],
   ['InboxPage', path.join(FRONTEND_DIR, 'pages', 'InboxPage.jsx')],
-  ['EmailListView', path.join(FRONTEND_DIR, 'components', 'emails', 'EmailListView.jsx')],
+  ['StatusBadge', path.join(FRONTEND_DIR, 'components', 'common', 'StatusBadge.jsx')],
+  ['Sidebar', path.join(FRONTEND_DIR, 'components', 'layout', 'Sidebar.jsx')],
   ['CampaignNoticeBanner', path.join(FRONTEND_DIR, 'components', 'campaigns', 'CampaignNoticeBanner.jsx')],
+  ['CampaignStatsGrid', path.join(FRONTEND_DIR, 'components', 'campaigns', 'CampaignStatsGrid.jsx')],
+  ['CampaignCard', path.join(FRONTEND_DIR, 'components', 'campaigns', 'CampaignCard.jsx')],
+  ['InboxToolbar', path.join(FRONTEND_DIR, 'components', 'emails', 'InboxToolbar.jsx')],
+  ['EmailListView', path.join(FRONTEND_DIR, 'components', 'emails', 'EmailListView.jsx')],
+  ['ComposeModal', path.join(FRONTEND_DIR, 'components', 'emails', 'ComposeModal.jsx')],
 ];
 
 for (const [comp, modulePath] of expectedExtractedModules) {

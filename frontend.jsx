@@ -6,21 +6,22 @@
 // campaign polling, sidebar layout, and the floating compose
 // modal while delegating page views to frontend/pages/*.
 //
-// TRANSITIONAL NOTE (Subphase B):
+// TRANSITIONAL NOTE (Subphase C):
 // - Services, constants, and utilities live in frontend/{services,constants,utils}/
 // - Page components live in frontend/pages/
-// - Prerequisite shared components (CampaignNoticeBanner, EmailListView)
+// - Shared UI components (Sidebar, ComposeModal, StatusBadge, CampaignCard,
+//   CampaignStatsGrid, CampaignNoticeBanner, InboxToolbar, EmailListView)
 //   live in frontend/components/
-// - Remaining shared layout/modal components (Subphase C), custom hooks
-//   (Subphase D), and entry-point migration to frontend/App.jsx (Subphase E)
-//   are scheduled for subsequent subphases.
+// - Custom hooks (Subphase D) and entry-point migration to frontend/App.jsx
+//   (Subphase E) are scheduled for subsequent subphases.
 // ============================================================
 
 // SECTION 01: Imports and Transitional Re-Exports
 
 import React, { useEffect, useState } from 'react';
-import { Mail, Menu, Minimize2, Paperclip, Send, Trash2, X } from 'lucide-react';
 
+import { ComposeModal } from './frontend/components/emails/ComposeModal.jsx';
+import { Sidebar } from './frontend/components/layout/Sidebar.jsx';
 import { MAIL_FOLDER_DEFINITIONS, MENU_ITEMS } from './frontend/constants/navigation.js';
 import { AnalyticsPage } from './frontend/pages/AnalyticsPage.jsx';
 import { CampaignCreationPage } from './frontend/pages/CampaignCreationPage.jsx';
@@ -807,201 +808,63 @@ export default function MailCo() {
     }
   };
 
+  const handleSelectPage = (page) => {
+    setCurrentPage(page);
+    if (page === 'inbox') {
+      setActiveFolder('inbox');
+      setSelectedEmail(null);
+      if (hasLiveScheduledOrSending) {
+        loadCampaigns({ silent: true });
+      }
+    }
+    if (page === 'campaigns') {
+      setSelectedCampaign(null);
+      loadCampaigns({ silent: true });
+    }
+  };
+
+  const handleSelectFolder = (folderId) => {
+    setActiveFolder(folderId);
+    setSelectedEmail(null);
+    if (folderId === 'sent' && hasLiveScheduledOrSending) {
+      loadCampaigns({ silent: true });
+    }
+  };
+
   return (
     <div className="flex h-screen bg-white">
-      {/* Sidebar */}
-      <div className="w-64 border-r border-gray-200 flex flex-col">
-        <div className="p-4 flex items-center gap-3">
-          <Menu className="w-6 h-6 text-gray-600 cursor-pointer" />
-          <Mail className="w-8 h-8 text-blue-600" />
-          <span className="text-xl text-gray-700 font-medium">MAIL-CO</span>
-        </div>
-
-        <div className="px-4 mb-4">
-          <button
-            onClick={() => setIsComposeOpen(true)}
-            className="bg-blue-100 hover:bg-blue-200 text-gray-800 font-medium py-3 px-6 rounded-2xl flex items-center gap-3 shadow-sm transition-all w-full"
-          >
-            <div className="w-10 h-10 flex items-center justify-center">
-              <svg className="w-8 h-8" viewBox="0 0 24 24" fill="none">
-                <path d="M3 3h18v18H3z" fill="#4285f4" />
-                <path d="M3 3l9 9" stroke="white" strokeWidth="2" />
-              </svg>
-            </div>
-            <span>Compose</span>
-          </button>
-        </div>
-
-        <div className="flex-1 overflow-y-auto">
-          {menuItems.map((item) => {
-            const Icon = item.icon;
-            const isActive = currentPage === item.page;
-            return (
-              <div
-                key={item.id}
-                onClick={() => {
-                  setCurrentPage(item.page);
-                  if (item.page === 'inbox') {
-                    setActiveFolder('inbox');
-                    setSelectedEmail(null);
-                    if (hasLiveScheduledOrSending) {
-                      loadCampaigns({ silent: true });
-                    }
-                  }
-                  if (item.page === 'campaigns') {
-                    setSelectedCampaign(null);
-                    loadCampaigns({ silent: true });
-                  }
-                }}
-                className={`flex items-center gap-4 px-6 py-2 cursor-pointer hover:bg-gray-100 rounded-r-full mr-2 ${
-                  isActive ? 'bg-blue-100 text-blue-600 font-medium' : 'text-gray-700'
-                }`}
-              >
-                <Icon className="w-5 h-5" />
-                <span className="flex-1">{item.name}</span>
-              </div>
-            );
-          })}
-
-          {currentPage === 'inbox' && (
-            <div className="mt-4 pt-4 border-t border-gray-200">
-              {folders.slice(1).map((folder) => {
-                const Icon = folder.icon;
-                const isActive = activeFolder === folder.id;
-                return (
-                  <div
-                    key={folder.id}
-                    onClick={() => {
-                      setActiveFolder(folder.id);
-                      setSelectedEmail(null);
-                      if (folder.id === 'sent' && hasLiveScheduledOrSending) {
-                        loadCampaigns({ silent: true });
-                      }
-                    }}
-                    className={`flex items-center gap-4 px-6 py-2 cursor-pointer hover:bg-gray-100 rounded-r-full mr-2 ${
-                      isActive ? 'bg-blue-100 text-blue-600 font-medium' : 'text-gray-700'
-                    }`}
-                  >
-                    <Icon className="w-5 h-5" />
-                    <span className="flex-1">{folder.name}</span>
-                    {folder.count > 0 && <span className="text-sm">{folder.count}</span>}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      </div>
+      <Sidebar
+        currentPage={currentPage}
+        activeFolder={activeFolder}
+        menuItems={menuItems}
+        folders={folders}
+        onOpenCompose={() => setIsComposeOpen(true)}
+        onSelectPage={handleSelectPage}
+        onSelectFolder={handleSelectFolder}
+      />
 
       {/* Main Content */}
       <div className="flex-1 flex flex-col">{renderPage()}</div>
 
-      {/* Compose Window */}
-      {isComposeOpen && (
-        <div
-          className={`fixed ${
-            composeMinimized ? 'bottom-0 right-4' : 'bottom-0 right-4'
-          } w-96 bg-white rounded-t-lg shadow-2xl border border-gray-300 z-50`}
-        >
-          <div className="bg-gray-900 text-white px-4 py-3 rounded-t-lg flex items-center justify-between">
-            <span className="font-medium">New Message</span>
-            <div className="flex items-center gap-2">
-              <button
-                onClick={() => setComposeMinimized(!composeMinimized)}
-                className="hover:bg-gray-700 p-1 rounded"
-              >
-                <Minimize2 className="w-4 h-4" />
-              </button>
-              <button
-                onClick={() => setIsComposeOpen(false)}
-                className="hover:bg-gray-700 p-1 rounded"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-          </div>
-
-          {!composeMinimized && (
-            <div className="flex flex-col h-96">
-              <div className="border-b border-gray-200 px-4 py-2">
-                <input
-                  type="text"
-                  placeholder="Recipients"
-                  className="w-full outline-none text-sm"
-                  value={composeTo}
-                  onChange={(e) => setComposeTo(e.target.value)}
-                />
-              </div>
-              <div className="border-b border-gray-200 px-4 py-2">
-                <input
-                  type="text"
-                  placeholder="Subject"
-                  className="w-full outline-none text-sm"
-                  value={composeSubject}
-                  onChange={(e) => setComposeSubject(e.target.value)}
-                />
-              </div>
-
-              <textarea
-                className="flex-1 px-4 py-2 outline-none resize-none text-sm"
-                placeholder="Compose email"
-                value={composeBody}
-                onChange={(e) => setComposeBody(e.target.value)}
-              />
-
-              {/* Attachments List */}
-              {composeAttachments.length > 0 && (
-                <div className="px-4 py-2 flex flex-wrap gap-2 border-t border-gray-100 bg-gray-50 max-h-24 overflow-y-auto">
-                  {composeAttachments.map((file, index) => (
-                    <div
-                      key={index}
-                      className="flex items-center gap-1 bg-white border border-gray-200 rounded px-2 py-1 text-xs text-gray-700"
-                    >
-                      <span className="truncate max-w-[150px]">{file.name}</span>
-                      <button
-                        onClick={() => removeAttachment(index)}
-                        className="hover:text-red-500"
-                      >
-                        <X className="w-3 h-3" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              <div className="border-t border-gray-200 px-4 py-3 flex items-center justify-between">
-                <button
-                  onClick={handleSendEmail}
-                  disabled={sending}
-                  className="bg-blue-600 hover:bg-blue-700 disabled:bg-gray-400 text-white px-4 py-2 rounded text-sm font-medium flex items-center gap-2"
-                >
-                  {sending ? 'Sending...' : 'Send'}
-                  <Send className="w-4 h-4" />
-                </button>
-                <div className="flex items-center gap-2">
-                  <input
-                    type="file"
-                    ref={fileInputRef}
-                    onChange={handleFileChange}
-                    className="hidden"
-                    multiple
-                  />
-                  <button
-                    onClick={handleAttachmentClick}
-                    className="p-2 hover:bg-gray-100 rounded"
-                    title="Attach file"
-                  >
-                    <Paperclip className="w-4 h-4 text-gray-600" />
-                  </button>
-                  <button className="p-2 hover:bg-gray-100 rounded">
-                    <Trash2 className="w-4 h-4 text-gray-600" />
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
-        </div>
-      )}
+      <ComposeModal
+        isOpen={isComposeOpen}
+        minimized={composeMinimized}
+        onToggleMinimize={() => setComposeMinimized(!composeMinimized)}
+        onClose={() => setIsComposeOpen(false)}
+        to={composeTo}
+        onToChange={setComposeTo}
+        subject={composeSubject}
+        onSubjectChange={setComposeSubject}
+        body={composeBody}
+        onBodyChange={setComposeBody}
+        attachments={composeAttachments}
+        fileInputRef={fileInputRef}
+        onAttachmentClick={handleAttachmentClick}
+        onFileChange={handleFileChange}
+        onRemoveAttachment={removeAttachment}
+        onSend={handleSendEmail}
+        sending={sending}
+      />
     </div>
   );
 }

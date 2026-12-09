@@ -20,6 +20,8 @@ import React from 'react';
 import { AlertCircle, ArrowLeft, Clock, RefreshCw, Trash2 } from 'lucide-react';
 
 import { CampaignNoticeBanner } from '../components/campaigns/CampaignNoticeBanner.jsx';
+import { CampaignStatsGrid } from '../components/campaigns/CampaignStatsGrid.jsx';
+import { StatusBadge } from '../components/common/StatusBadge.jsx';
 import { getCampaignStatusMeta, getRecipientDeliveryMeta } from '../utils/campaignStatus.js';
 import { formatCampaignSchedule } from '../utils/dateTime.js';
 
@@ -100,11 +102,7 @@ export function CampaignDetailView({
             <div>
               <div className="flex items-center gap-3">
                 <h1 className="text-2xl font-medium text-gray-900">{campaign.name}</h1>
-                <span
-                  className={`px-3 py-1 rounded-full text-sm font-medium ${statusMeta.badgeClass}`}
-                >
-                  {statusMeta.label}
-                </span>
+                <StatusBadge label={statusMeta.label} badgeClass={statusMeta.badgeClass} />
               </div>
               <p className="text-sm text-gray-500 mt-1">
                 Created {campaign.createdAt ? new Date(campaign.createdAt).toLocaleString() : 'N/A'}
@@ -274,28 +272,13 @@ export function CampaignDetailView({
             />
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-5 gap-4">
-            <div className="text-center p-3 bg-gray-50 rounded">
-              <p className="text-2xl font-semibold text-gray-900">{totalCount}</p>
-              <p className="text-sm text-gray-500">Total</p>
-            </div>
-            <div className="text-center p-3 bg-blue-50 rounded">
-              <p className="text-2xl font-semibold text-blue-700">{sentCount}</p>
-              <p className="text-sm text-gray-500">Sent</p>
-            </div>
-            <div className="text-center p-3 bg-red-50 rounded">
-              <p className="text-2xl font-semibold text-red-700">{failedCount}</p>
-              <p className="text-sm text-gray-500">Failed</p>
-            </div>
-            <div className="text-center p-3 bg-green-50 rounded">
-              <p className="text-2xl font-semibold text-green-700">{openedCount}</p>
-              <p className="text-sm text-gray-500">Opened</p>
-            </div>
-            <div className="text-center p-3 bg-purple-50 rounded">
-              <p className="text-2xl font-semibold text-purple-700">{repliedCount}</p>
-              <p className="text-sm text-gray-500">Replied</p>
-            </div>
-          </div>
+          <CampaignStatsGrid
+            totalCount={totalCount}
+            sentCount={sentCount}
+            failedCount={failedCount}
+            openedCount={openedCount}
+            repliedCount={repliedCount}
+          />
         </div>
 
         {/* Recipients Table */}
@@ -333,11 +316,12 @@ export function CampaignDetailView({
                         <p className="text-xs text-red-600 mt-0.5">{delivery.error}</p>
                       )}
                     </div>
-                    <span
-                      className={`px-2.5 py-0.5 rounded-full text-xs font-medium flex-shrink-0 ${recMeta.badgeClass}`}
-                    >
-                      {recMeta.label}
-                    </span>
+                    <StatusBadge
+                      label={recMeta.label}
+                      badgeClass={recMeta.badgeClass}
+                      size="sm"
+                      className="flex-shrink-0"
+                    />
                   </div>
                 );
               })}
