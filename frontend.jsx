@@ -2,18 +2,19 @@
 // MODULE: MAIL-CO Transitional Root Frontend Coordinator
 // ============================================================
 // PURPOSE:
-// Coordinates top-level application state, navigation, passive
-// campaign polling, sidebar layout, and the floating compose
-// modal while delegating page views to frontend/pages/*.
+// Coordinates top-level application navigation, hook composition,
+// sidebar layout, and the floating compose modal while delegating
+// domain state to frontend/hooks/* and views to frontend/pages/*.
 //
-// TRANSITIONAL NOTE (Subphase C):
+// TRANSITIONAL NOTE (Subphase D):
 // - Services, constants, and utilities live in frontend/{services,constants,utils}/
 // - Page components live in frontend/pages/
 // - Shared UI components (Sidebar, ComposeModal, StatusBadge, CampaignCard,
 //   CampaignStatsGrid, CampaignNoticeBanner, InboxToolbar, EmailListView)
 //   live in frontend/components/
-// - Custom hooks (Subphase D) and entry-point migration to frontend/App.jsx
-//   (Subphase E) are scheduled for subsequent subphases.
+// - Custom domain & lifecycle hooks (useLatest, useResume, useEmails,
+//   useGmail, useCompose, useCampaigns) live in frontend/hooks/
+// - Entry-point migration to frontend/App.jsx is scheduled for Subphase E.
 // ============================================================
 
 // SECTION 01: Imports and Transitional Re-Exports
@@ -23,6 +24,7 @@ import React, { useEffect, useState } from 'react';
 import { ComposeModal } from './frontend/components/emails/ComposeModal.jsx';
 import { Sidebar } from './frontend/components/layout/Sidebar.jsx';
 import { MENU_ITEMS } from './frontend/constants/navigation.js';
+import { useCampaigns } from './frontend/hooks/useCampaigns.js';
 import { useCompose } from './frontend/hooks/useCompose.js';
 import { useEmails } from './frontend/hooks/useEmails.js';
 import { useGmail } from './frontend/hooks/useGmail.js';
@@ -38,7 +40,6 @@ import { EmailViewPage } from './frontend/pages/EmailViewPage.jsx';
 import { InboxPage } from './frontend/pages/InboxPage.jsx';
 import { ProfilePage } from './frontend/pages/ProfilePage.jsx';
 import { TemplatePage } from './frontend/pages/TemplatePage.jsx';
-import { apiRequest } from './frontend/services/api.js';
 import {
   createCampaignRefreshController,
   executeCancelCampaignAction,
@@ -84,7 +85,7 @@ export {
   TemplatePage,
 };
 
-// SECTION 02: Root Application Component and State
+// SECTION 02: Root Application Component and Hook Composition
 
 export default function MailCo() {
   const [currentPage, setCurrentPage] = useState('inbox');
@@ -115,16 +116,27 @@ export default function MailCo() {
     handleResumeRemove,
   } = useResume();
 
-  // Campaign state
-  const [campaigns, setCampaigns] = useState([]);
-  const [selectedCampaign, setSelectedCampaign] = useState(null);
-  const [campaignsLoading, setCampaignsLoading] = useState(false);
-  const [campaignAction, setCampaignAction] = useState({ id: null, type: null });
-  const [campaignNotice, setCampaignNotice] = useState(null);
-  const isMountedRef = React.useRef(true);
-  const prevCampaignSnapRef = React.useRef(null);
-  const suppressNextAutoEmailSyncRef = React.useRef(false);
-  const campaignRefreshControllerRef = React.useRef(null);
+  // Campaign state, passive polling, and mutation handlers
+  const {
+    campaigns,
+    activeSelectedCampaign,
+    campaignsLoading,
+    campaignAction,
+    campaignNotice,
+    hasLiveScheduledOrSending,
+    loadCampaigns,
+    handleCreateCampaign,
+    handleSendCampaign,
+    handleCancelCampaign,
+    handleDeleteCampaign,
+    dismissCampaignNotice,
+    clearSelectedCampaign,
+    selectCampaign,
+  } = useCampaigns({
+    refreshEmails: loadEmails,
+    isPollingEnabled: currentPage === 'campaigns',
+    onCampaignCreated: () => setCurrentPage('campaigns'),
+  });
 
   // Gmail OAuth and sync state
   const {
@@ -158,16 +170,9 @@ export default function MailCo() {
     handleSendEmail,
   } = useCompose({ refreshEmails: loadEmails });
 
-  // SECTION 03: Navigation Metadata and Lifecycle Effects
+  // SECTION 03: Navigation Metadata and Initial Bootstrap
 
   const menuItems = MENU_ITEMS;
-
-  useEffect(() => {
-    isMountedRef.current = true;
-    return () => {
-      isMountedRef.current = false;
-    };
-  }, []);
 
   // Load resume, campaigns, Gmail status, and emails on mount
   useEffect(() => {
@@ -175,269 +180,9 @@ export default function MailCo() {
     loadCampaigns();
     checkGmailStatus();
     loadEmails();
-  }, []);
+  }, [loadResume, loadCampaigns, checkGmailStatus, loadEmails]);
 
-  // SECTION 04: Campaign Refresh Coordination
-
-  if (!campaignRefreshControllerRef.current) {
-    campaignRefreshControllerRef.current = createCampaignRefreshController({
-      fetchCampaigns: () => apiRequest('/campaigns'),
-      onApply: (data) => {
-        const shouldSyncSent =
-          !suppressNextAutoEmailSyncRef.current &&
-          shouldRefreshEmailsOnCampaignUpdate(prevCampaignSnapRef.current, data);
-        suppressNextAutoEmailSyncRef.current = false;
-        prevCampaignSnapRef.current = buildCampaignSnapshotMap(data);
-
-        setCampaigns(data);
-        setSelectedCampaign((prev) => {
-          if (!prev) return null;
-          const updated = data.find((c) => c.id === prev.id);
-          return updated || null;
-        });
-
-        if (shouldSyncSent) {
-          loadEmails();
-        }
-      },
-      onLoadingChange: (isLoading) => {
-        setCampaignsLoading(isLoading);
-      },
-      onError: (error) => {
-        console.error('Error loading campaigns:', error);
-        // Don't show alert for network errors - backend might not be running
-        if (error && error.message && error.message.includes('Failed to fetch')) {
-          console.warn(
-            'Backend server might not be running. Make sure Flask server is running on port 5001'
-          );
-        }
-      },
-      isMounted: () => isMountedRef.current,
-    });
-  }
-
-  const invalidateCampaignRefresh = () => {
-    campaignRefreshControllerRef.current?.invalidate();
-  };
-
-  const loadCampaigns = async ({
-    silent = false,
-    force = false,
-    suppressEmailSync = false,
-  } = {}) => {
-    if (suppressEmailSync) {
-      suppressNextAutoEmailSyncRef.current = true;
-    }
-    return campaignRefreshControllerRef.current.refresh({ silent, force });
-  };
-
-  const hasLiveScheduledOrSending = campaigns.some(
-    (c) => c && (c.status === 'scheduled' || c.status === 'sending')
-  );
-
-  // Passive read-only status refresh when viewing active scheduled/sending campaigns (never triggers sending)
-  useEffect(() => {
-    if (currentPage !== 'campaigns' || !hasLiveScheduledOrSending) {
-      return undefined;
-    }
-    const intervalId = setInterval(() => {
-      loadCampaigns({ silent: true });
-    }, 5000);
-    return () => clearInterval(intervalId);
-  }, [currentPage, hasLiveScheduledOrSending]);
-
-  // SECTION 05: Campaign Action Handlers
-
-  // Campaign creation (Draft, Immediate Send Now, or Scheduled)
-  const handleCreateCampaign = async (campaignData) => {
-    if (campaignAction.type) {
-      return;
-    }
-
-    const sendImmediately = Boolean(campaignData.sendImmediately);
-    const isScheduled = Boolean(campaignData.scheduledAt);
-
-    if (sendImmediately) {
-      const recipientCount = Array.isArray(campaignData.recipients)
-        ? campaignData.recipients.length
-        : 0;
-      if (
-        !confirm(
-          `Are you sure you want to send "${campaignData.name}" immediately to ${recipientCount} recipient(s)?`
-        )
-      ) {
-        return;
-      }
-    }
-
-    setCampaignAction({ id: 'new', type: 'creating' });
-    setCampaignNotice(null);
-
-    try {
-      const requestBody = {
-        name: campaignData.name,
-        recipients: campaignData.recipients,
-        attachResume: campaignData.attachResume,
-      };
-      if (isScheduled) {
-        requestBody.scheduledAt = campaignData.scheduledAt;
-        requestBody.scheduledTimezone = campaignData.scheduledTimezone;
-      }
-
-      const created = await apiRequest('/campaigns', {
-        method: 'POST',
-        body: requestBody,
-      });
-
-      invalidateCampaignRefresh();
-      setSelectedCampaign(null);
-      setCurrentPage('campaigns');
-
-      if (sendImmediately && created && created.id !== undefined) {
-        setCampaignAction({ id: created.id, type: 'sending' });
-        try {
-          const sendResult = await apiRequest(`/campaigns/${created.id}/send`, {
-            method: 'POST',
-          });
-          invalidateCampaignRefresh();
-          setCampaignNotice({
-            type: sendResult.partialFailure ? 'info' : 'success',
-            message: `Campaign "${created.name}" sent: ${sendResult.sent} sent, ${sendResult.failed} failed.`,
-          });
-        } catch (sendError) {
-          invalidateCampaignRefresh();
-          console.error('Error sending newly created campaign:', sendError);
-          setCampaignNotice({
-            type: 'error',
-            message: sendError.status
-              ? `Campaign created as draft, but sending failed: ${sendError.message}`
-              : 'Campaign created, but failed to send emails.',
-          });
-        } finally {
-          await loadCampaigns({ force: true, suppressEmailSync: true });
-          await loadEmails();
-        }
-        return;
-      }
-
-      if (isScheduled && created) {
-        const info = formatCampaignSchedule(created.scheduledAt, created.scheduledTimezone);
-        setCampaignNotice({
-          type: 'success',
-          message: info
-            ? `Campaign "${created.name}" scheduled for ${info.dateLabel} at ${info.timeLabel} (${info.timezoneLabel}).`
-            : `Campaign "${created.name}" scheduled successfully.`,
-        });
-      } else if (created) {
-        setCampaignNotice({
-          type: 'success',
-          message: `Draft campaign "${created.name}" created.`,
-        });
-      }
-
-      await loadCampaigns({ force: true });
-    } catch (error) {
-      console.error('Error creating campaign:', error);
-      throw error;
-    } finally {
-      setCampaignAction({ id: null, type: null });
-    }
-  };
-
-  const handleSendCampaign = async (campaignId) => {
-    if (campaignAction.type) {
-      return;
-    }
-    if (
-      !confirm(
-        'Are you sure you want to send this campaign? This will send emails to all recipients.'
-      )
-    ) {
-      return;
-    }
-
-    setCampaignAction({ id: campaignId, type: 'sending' });
-    setCampaignNotice(null);
-    try {
-      const result = await apiRequest(`/campaigns/${campaignId}/send`, {
-        method: 'POST',
-      });
-
-      invalidateCampaignRefresh();
-      setCampaignNotice({
-        type: result.partialFailure ? 'info' : 'success',
-        message: `Campaign sent! ${result.sent} emails sent, ${result.failed} failed.`,
-      });
-      await loadCampaigns({ force: true, suppressEmailSync: true });
-      await loadEmails();
-    } catch (error) {
-      invalidateCampaignRefresh();
-      console.error('Error sending campaign:', error);
-      const errText = error.status ? `Error: ${error.message}` : 'Failed to send campaign';
-      setCampaignNotice({ type: 'error', message: errText });
-      await loadCampaigns({ silent: true, force: true });
-    } finally {
-      setCampaignAction({ id: null, type: null });
-    }
-  };
-
-  const handleCancelCampaign = async (campaign) => {
-    return executeCancelCampaignAction({
-      campaign,
-      currentActionType: campaignAction.type,
-      confirmFn: (msg) => confirm(msg),
-      requestFn: apiRequest,
-      invalidateRefresh: invalidateCampaignRefresh,
-      applyCampaignUpdate: (updatedCampaign) => {
-        setCampaigns((prev) =>
-          prev.map((c) => (c.id === updatedCampaign.id ? updatedCampaign : c))
-        );
-        setSelectedCampaign((prev) =>
-          prev && prev.id === updatedCampaign.id ? updatedCampaign : prev
-        );
-      },
-      setAction: setCampaignAction,
-      setNotice: setCampaignNotice,
-      refreshCampaigns: loadCampaigns,
-    });
-  };
-
-  const handleDeleteCampaign = async (campaign) => {
-    if (!campaign || campaign.id === undefined || campaignAction.type) {
-      return;
-    }
-    if (!confirm(`Delete campaign "${campaign.name}"? This action cannot be undone.`)) {
-      return;
-    }
-
-    setCampaignAction({ id: campaign.id, type: 'deleting' });
-    setCampaignNotice(null);
-
-    try {
-      await apiRequest(`/campaigns/${campaign.id}`, {
-        method: 'DELETE',
-      });
-      invalidateCampaignRefresh();
-      setSelectedCampaign((prev) => (prev && prev.id === campaign.id ? null : prev));
-      setCampaignNotice({
-        type: 'success',
-        message: `Campaign "${campaign.name}" deleted.`,
-      });
-      await loadCampaigns({ silent: true, force: true });
-    } catch (error) {
-      invalidateCampaignRefresh();
-      console.error('Error deleting campaign:', error);
-      setCampaignNotice({
-        type: 'error',
-        message: error.message || 'Failed to delete campaign.',
-      });
-      await loadCampaigns({ silent: true, force: true });
-    } finally {
-      setCampaignAction({ id: null, type: null });
-    }
-  };
-
-  // SECTION 06: Page Routing and Shell Layout Rendering
+  // SECTION 04: Page Routing and Shell Layout Rendering
 
   const renderPage = () => {
     if (currentPage === 'profile') {
@@ -461,20 +206,16 @@ export default function MailCo() {
       );
     }
     if (currentPage === 'campaigns') {
-      const activeSelectedCampaign = selectedCampaign
-        ? campaigns.find((c) => c.id === selectedCampaign.id) || selectedCampaign
-        : null;
-
       if (activeSelectedCampaign) {
         return (
           <CampaignDetailView
             campaign={activeSelectedCampaign}
             resume={resume}
             campaignNotice={campaignNotice}
-            onDismissNotice={() => setCampaignNotice(null)}
+            onDismissNotice={dismissCampaignNotice}
             actionCampaignId={campaignAction.id}
             actionType={campaignAction.type}
-            onBack={() => setSelectedCampaign(null)}
+            onBack={clearSelectedCampaign}
             onRefresh={loadCampaigns}
             onSendCampaign={handleSendCampaign}
             onCancelCampaign={handleCancelCampaign}
@@ -489,18 +230,15 @@ export default function MailCo() {
           campaignsLoading={campaignsLoading}
           resume={resume}
           campaignNotice={campaignNotice}
-          onDismissNotice={() => setCampaignNotice(null)}
+          onDismissNotice={dismissCampaignNotice}
           actionCampaignId={campaignAction.id}
           actionType={campaignAction.type}
           onRefresh={loadCampaigns}
           onNewCampaign={() => {
-            setCampaignNotice(null);
+            dismissCampaignNotice();
             setCurrentPage('create-campaign');
           }}
-          onSelectCampaign={(c) => {
-            setCampaignNotice(null);
-            setSelectedCampaign(c);
-          }}
+          onSelectCampaign={selectCampaign}
           onSendCampaign={handleSendCampaign}
           onCancelCampaign={handleCancelCampaign}
         />
@@ -544,7 +282,7 @@ export default function MailCo() {
       }
     }
     if (page === 'campaigns') {
-      setSelectedCampaign(null);
+      clearSelectedCampaign();
       loadCampaigns({ silent: true });
     }
   };

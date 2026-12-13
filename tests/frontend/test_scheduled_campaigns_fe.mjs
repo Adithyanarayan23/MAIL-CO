@@ -20,6 +20,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 const FRONTEND_PATH = path.join(REPO_ROOT, 'frontend.jsx');
+const USE_CAMPAIGNS_PATH = path.join(REPO_ROOT, 'frontend', 'hooks', 'useCampaigns.js');
 
 function collectFrontendFiles(dir) {
   const out = [];
@@ -39,7 +40,7 @@ const allSources = [FRONTEND_PATH, ...collectFrontendFiles(path.join(REPO_ROOT, 
   (p) => fs.readFileSync(p, 'utf8')
 );
 const combinedSrc = allSources.join('\n');
-const rawSrc = fs.readFileSync(FRONTEND_PATH, 'utf8');
+const campaignHookSrc = fs.readFileSync(USE_CAMPAIGNS_PATH, 'utf8');
 
 assert.equal(
   (combinedSrc.match(/\bfetch\s*\(/g) || []).length,
@@ -48,18 +49,20 @@ assert.equal(
 );
 assert.ok(!combinedSrc.includes('execute_campaign_send'), 'Browser must never execute campaigns directly');
 
-const intervalIdx = rawSrc.indexOf('setInterval(');
+const intervalIdx = campaignHookSrc.indexOf('setInterval(');
 assert.notEqual(intervalIdx, -1, 'Expected passive polling setInterval');
-const intervalSnippet = rawSrc.slice(intervalIdx, intervalIdx + 200);
+const intervalSnippet = campaignHookSrc.slice(intervalIdx, intervalIdx + 200);
 assert.ok(
   intervalSnippet.includes('loadCampaigns({ silent: true })'),
   'setInterval must only silently refresh campaign state'
 );
 assert.ok(!intervalSnippet.includes('/send'), 'Browser timer must never trigger campaign sending!');
 
-const sendHandlerStart = rawSrc.indexOf('const handleSendCampaign = async');
-const cancelHandlerStart = rawSrc.indexOf('const handleCancelCampaign = async');
-const sendHandlerBody = rawSrc.slice(sendHandlerStart, cancelHandlerStart);
+const sendHandlerStart = campaignHookSrc.indexOf('const handleSendCampaign = useCallback(');
+const cancelHandlerStart = campaignHookSrc.indexOf('const handleCancelCampaign = useCallback(');
+assert.notEqual(sendHandlerStart, -1, 'Expected handleSendCampaign in useCampaigns.js');
+assert.notEqual(cancelHandlerStart, -1, 'Expected handleCancelCampaign in useCampaigns.js');
+const sendHandlerBody = campaignHookSrc.slice(sendHandlerStart, cancelHandlerStart);
 assert.ok(sendHandlerBody.includes('confirm('), 'handleSendCampaign should still confirm before sending');
 assert.ok(
   !sendHandlerBody.includes('alert('),

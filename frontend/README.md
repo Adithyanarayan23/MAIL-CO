@@ -2,9 +2,9 @@
 
 ## 1. Directory Purpose
 
-`frontend/` houses the modularized React source modules for MAIL-CO, separating API transport, concurrency-safe refresh orchestration, static configuration constants, pure domain utilities, reusable UI components, and top-level page views.
+`frontend/` houses the modularized React source modules for MAIL-CO, separating API transport, concurrency-safe refresh orchestration, static configuration constants, pure domain utilities, domain state hooks, reusable UI components, and top-level page views.
 
-## 2. Current Transitional Architecture (Subphases A, B & C Complete)
+## 2. Current Transitional Architecture (Subphases A, B, C & D Complete)
 
 The frontend modularization is executing incrementally across six gated subphases (`A` through `F`):
 
@@ -19,11 +19,12 @@ The frontend modularization is executing incrementally across six gated subphase
   - `frontend/components/layout/` — `Sidebar.jsx`
   - `frontend/components/campaigns/` — `CampaignNoticeBanner.jsx`, `CampaignStatsGrid.jsx`, `CampaignCard.jsx`
   - `frontend/components/emails/` — `InboxToolbar.jsx`, `EmailListView.jsx`, `ComposeModal.jsx`
-- **Subphase D — State Management and Hook Extraction (Pending)**
+- **Subphase D — State Management and Hook Extraction (Completed)**
+  - `frontend/hooks/` — `useLatest.js`, `useResume.js`, `useEmails.js`, `useGmail.js`, `useCompose.js`, and `useCampaigns.js`.
 - **Subphase E — Application Entry-Point Restructuring & Monolith Removal (Pending)**
 - **Subphase F — Architecture Documentation & Full Verification (Pending)**
 
-During this transitional stage, root `main.jsx` and root `frontend.jsx` remain the active Vite entry points. `frontend.jsx` now holds only the `MailCo` state/effects/handlers coordinator and composes `<Sidebar />`, `<ComposeModal />`, and the 8 page components with zero inline page/layout markup duplication.
+During this transitional stage, root `main.jsx` and root `frontend.jsx` remain the active Vite entry points. `frontend.jsx` now owns only `currentPage` navigation, initial mount bootstrapping, hook composition, and prop routing across `<Sidebar />`, `<ComposeModal />`, and the 8 page components.
 
 ## 3. Directory Map & Dependencies
 
@@ -44,6 +45,14 @@ frontend/
 │   ├── campaignStatus.js                 # Depends on: none
 │   ├── emailHelpers.js                   # Depends on: none
 │   └── recipientHelpers.js               # Depends on: none
+├── hooks/
+│   ├── README.md
+│   ├── useLatest.js                      # Depends on: react
+│   ├── useResume.js                      # Depends on: react, services/api, ./useLatest
+│   ├── useEmails.js                      # Depends on: react, constants/navigation, services/api, utils/emailHelpers, ./useLatest
+│   ├── useGmail.js                       # Depends on: react, services/api, ./useLatest
+│   ├── useCompose.js                     # Depends on: react, services/api, ./useLatest
+│   └── useCampaigns.js                   # Depends on: react, services/{api,campaignRefresh}, utils/{campaignStatus,dateTime}, ./useLatest
 ├── components/
 │   ├── README.md
 │   ├── common/
@@ -70,17 +79,20 @@ frontend/
     └── InboxPage.jsx                     # Depends on: ./EmailViewPage, components/emails/{InboxToolbar,EmailListView}
 ```
 
-The dependency graph is strictly acyclic (`frontend.jsx -> pages -> components -> services/utils -> constants`).
+The dependency graph is strictly acyclic (`frontend.jsx -> {pages, hooks, components} -> services/utils -> constants`), and domain hooks never import one another.
 
 ## 4. Relevant Tests
 
-Run the permanent frontend regression suites from the repository root:
+Run the permanent frontend regression suites and mounted hook suites from the repository root:
 
 ```bash
 node tests/frontend/test_api_service.mjs
 node tests/frontend/test_recipients_and_email_utils.mjs
 node tests/frontend/test_scheduled_campaigns_fe.mjs
 node tests/frontend/test_pages_rendering.mjs
+npx vitest run tests/frontend/hooks_checkpoint1.test.jsx --environment jsdom
+npx vitest run tests/frontend/hooks_checkpoint2.test.jsx --environment jsdom
+npm run test:hooks
 ```
 
 And build the production bundle with:
@@ -92,4 +104,5 @@ npm run build
 ## 5. Extending Safely
 
 - Keep all HTTP `fetch()` calls centralized inside `frontend/services/api.js` so `X-MailCo-Token` acquisition, caching, and `403` token-rotation retry apply uniformly.
-- Components in `frontend/components/` must remain prop-driven and must never import from `frontend/pages/` or root `frontend.jsx`.
+- Domain hooks in `frontend/hooks/` must never import other domain hooks or accept `setCurrentPage`; pass explicit callbacks or boolean flags from the root coordinator and read callbacks via `useLatest`.
+- Components in `frontend/components/` must remain prop-driven and must never import from `frontend/pages/`, `frontend/hooks/`, or root `frontend.jsx`.
