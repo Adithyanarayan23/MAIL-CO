@@ -2,9 +2,10 @@
 
 ## 1. Directory Purpose & Entry-Point Flow
 
-`frontend/` houses the complete modularized React application for MAIL-CO: the Vite DOM bootstrap entry (`main.jsx`), the top-level `MailCo` application coordinator (`App.jsx`), static configuration constants, CSRF-aware API and refresh services, pure domain utilities, domain state hooks, reusable UI components, and top-level page views.
+`frontend/` houses the modularized React 18 single-page application for MAIL-CO: the Vite DOM bootstrap entry (`main.jsx`), the top-level `MailCo` application coordinator (`App.jsx`), static configuration constants, CSRF-aware API and refresh services, pure domain utilities, domain state hooks, reusable UI components, and top-level page views.
 
-### Application Entry-Point Flow
+- **Full Architecture Reference**: [docs/FRONTEND_ARCHITECTURE.md](../docs/FRONTEND_ARCHITECTURE.md)
+- **Frontend Test Guide**: [tests/frontend/README.md](../tests/frontend/README.md)
 
 ```text
 index.html  (<script type="module" src="/frontend/main.jsx">)
@@ -12,121 +13,51 @@ index.html  (<script type="module" src="/frontend/main.jsx">)
         └── frontend/App.jsx  (export default function MailCo())
 ```
 
-Root `index.html`, `vite.config.js`, `package.json`, and `package-lock.json` remain at the repository root while all React source modules live exclusively under `frontend/`.
+Root `index.html`, `vite.config.js`, `package.json`, and `package-lock.json` remain at the repository root while all React source modules live under `frontend/`.
 
-## 2. Architecture Status (Subphases A–E Complete)
+## 2. Modularization Status (Subphases A–F Complete)
 
-- **Subphase A — API Services, Constants, and Utilities (Completed)**
-  - `frontend/constants/` — static navigation definitions and IANA timezone catalogs.
-  - `frontend/services/` — centralized CSRF-aware `apiRequest()` client and epoch/runner-guarded campaign refresh/cancellation coordinator.
-  - `frontend/utils/` — DST-safe timezone math, campaign/recipient status mapping, email filtering, and recipient deduplication/merging helpers.
-- **Subphase B — Page Component Extraction (Completed)**
-  - `frontend/pages/` — all 8 top-level page views (`ProfilePage`, `CampaignCreationPage`, `CampaignsPage`, `CampaignDetailPage` / `CampaignDetailView`, `TemplatePage`, `AnalyticsPage`, `EmailViewPage`, `InboxPage`).
-- **Subphase C — Shared Component Extraction (Completed)**
-  - `frontend/components/common/` — `StatusBadge.jsx`
-  - `frontend/components/layout/` — `Sidebar.jsx`
-  - `frontend/components/campaigns/` — `CampaignNoticeBanner.jsx`, `CampaignStatsGrid.jsx`, `CampaignCard.jsx`
-  - `frontend/components/emails/` — `InboxToolbar.jsx`, `EmailListView.jsx`, `ComposeModal.jsx`
-- **Subphase D — State Management and Hook Extraction (Completed)**
-  - `frontend/hooks/` — `useLatest.js`, `useResume.js`, `useEmails.js`, `useGmail.js`, `useCompose.js`, and `useCampaigns.js`.
-- **Subphase E — Permanent Application Entry-Point Restructuring (Completed)**
-  - `frontend/main.jsx` & `frontend/App.jsx` — permanent entry point and `MailCo` coordinator; transitional root `main.jsx`, root `frontend.jsx`, and transitional re-exports removed.
-- **Subphase F — Architecture Documentation & Full Verification (Pending)**
+- **Subphase A — API Services, Constants, and Utilities**: [constants/README.md](./constants/README.md), [services/README.md](./services/README.md), [utils/README.md](./utils/README.md)
+- **Subphase B — Page Component Extraction**: [pages/README.md](./pages/README.md)
+- **Subphase C — Shared Component Extraction**: [components/README.md](./components/README.md)
+- **Subphase D — State Management & Lifecycle-Hardened Hooks**: [hooks/README.md](./hooks/README.md)
+- **Subphase E — Permanent Entry-Point Restructuring**: `frontend/main.jsx` & `frontend/App.jsx` active; legacy root `main.jsx` and `frontend.jsx` removed
+- **Subphase F — Frontend Architecture Documentation & Readability Audit**: [docs/FRONTEND_ARCHITECTURE.md](../docs/FRONTEND_ARCHITECTURE.md) & [tests/frontend/README.md](../tests/frontend/README.md)
 
-## 3. `frontend/App.jsx` (`MailCo`) Responsibilities
+## 3. File Inventory & Acyclic Dependency Boundaries
 
-`frontend/App.jsx` exports `default function MailCo()` and owns strictly:
-1. Top-level `currentPage` navigation state (`'inbox'`, `'profile'`, `'campaigns'`, `'create-campaign'`, `'template'`, `'analytics'`).
-2. Composition of the five domain hooks (`useEmails`, `useResume`, `useCampaigns`, `useGmail`, `useCompose`) and cross-domain callback wiring (`refreshEmails: loadEmails`, `isPollingEnabled: currentPage === 'campaigns'`, `onCampaignCreated: () => setCurrentPage('campaigns')`).
-3. Initial mount bootstrap sequence (`loadResume()`, `loadCampaigns()`, `checkGmailStatus()`, `loadEmails()`).
-4. Page- and folder-selection coordination (`handleSelectPage`, `handleSelectFolder`) and shell rendering (`<Sidebar />`, active page view, and `<ComposeModal />`).
+| Path | Lines | Responsibility | Allowed Downward Dependencies |
+| :--- | ---: | :--- | :--- |
+| `main.jsx` | 19 | Mounts `<App />` into `#root` inside `<React.StrictMode>`. | `react`, `react-dom/client`, `./App.jsx` |
+| `App.jsx` | 284 | `MailCo` root coordinator: owns `currentPage`, composes 5 domain hooks, runs 4-endpoint mount bootstrap, and routes `<Sidebar />`, active page, and `<ComposeModal />`. | `react`, `./components/*`, `./constants/navigation.js`, `./hooks/*`, `./pages/*` |
+| `constants/` | 2 files | `navigation.js` (42 lines), `timezones.js` (44 lines). | `lucide-react` (`navigation.js` only) |
+| `services/` | 2 files | `api.js` (148 lines — sole `fetch()` + CSRF), `campaignRefresh.js` (232 lines — single-flight refresh & cancel). | Browser `fetch`, `import.meta.env` (zero React imports) |
+| `utils/` | 4 files | `campaignStatus.js` (147), `dateTime.js` (383), `emailHelpers.js` (69), `recipientHelpers.js` (141). | `../constants/timezones.js`, `Intl` |
+| `hooks/` | 6 files | `useLatest.js` (30), `useResume.js` (146), `useEmails.js` (229), `useGmail.js` (128), `useCompose.js` (177), `useCampaigns.js` (616). | `react`, `./useLatest.js`, `../services/*`, `../utils/*`, `../constants/navigation.js` |
+| `components/` | 8 files | `StatusBadge` (37), `Sidebar` (112), `CampaignNoticeBanner` (65), `CampaignStatsGrid` (67), `CampaignCard` (198), `InboxToolbar` (82), `EmailListView` (137), `ComposeModal` (160). | `react`, `lucide-react`, `./common/StatusBadge`, `./CampaignStatsGrid`, `../../utils/{campaignStatus,dateTime}` |
+| `pages/` | 8 files | `InboxPage` (101), `EmailViewPage` (135), `ProfilePage` (123), `CampaignsPage` (120), `CampaignDetailPage` (337), `CampaignCreationPage` (540), `TemplatePage` (131), `AnalyticsPage` (136). | `react`, `lucide-react`, `../components/*`, `../services/api.js`, `../utils/*` |
 
-## 4. Directory Map & Acyclic Dependency Graph
-
-```text
-frontend/
-├── README.md
-├── main.jsx                              # Depends on: react, react-dom/client, ./App.jsx
-├── App.jsx                               # Depends on: react, ./components/*, ./constants/navigation, ./hooks/*, ./pages/*
-├── constants/
-│   ├── README.md
-│   ├── navigation.js                     # Depends on: lucide-react
-│   └── timezones.js                      # Depends on: none
-├── services/
-│   ├── README.md
-│   ├── api.js                            # Depends on: browser fetch, import.meta.env
-│   └── campaignRefresh.js                # Depends on: injected callbacks
-├── utils/
-│   ├── README.md
-│   ├── dateTime.js                       # Depends on: ../constants/timezones.js, Intl
-│   ├── campaignStatus.js                 # Depends on: none
-│   ├── emailHelpers.js                   # Depends on: none
-│   └── recipientHelpers.js               # Depends on: none
-├── hooks/
-│   ├── README.md
-│   ├── useLatest.js                      # Depends on: react
-│   ├── useResume.js                      # Depends on: react, services/api, ./useLatest
-│   ├── useEmails.js                      # Depends on: react, constants/navigation, services/api, utils/emailHelpers, ./useLatest
-│   ├── useGmail.js                       # Depends on: react, services/api, ./useLatest
-│   ├── useCompose.js                     # Depends on: react, services/api, ./useLatest
-│   └── useCampaigns.js                   # Depends on: react, services/{api,campaignRefresh}, utils/{campaignStatus,dateTime}, ./useLatest
-├── components/
-│   ├── README.md
-│   ├── common/
-│   │   └── StatusBadge.jsx               # Depends on: react
-│   ├── layout/
-│   │   └── Sidebar.jsx                   # Depends on: react, lucide-react
-│   ├── campaigns/
-│   │   ├── CampaignNoticeBanner.jsx      # Depends on: react, lucide-react
-│   │   ├── CampaignStatsGrid.jsx         # Depends on: react
-│   │   └── CampaignCard.jsx              # Depends on: common/StatusBadge, ./CampaignStatsGrid, utils/{campaignStatus,dateTime}
-│   └── emails/
-│       ├── InboxToolbar.jsx              # Depends on: react, lucide-react
-│       ├── EmailListView.jsx             # Depends on: react, lucide-react
-│       └── ComposeModal.jsx              # Depends on: react, lucide-react
-└── pages/
-    ├── README.md
-    ├── ProfilePage.jsx                   # Depends on: react, lucide-react
-    ├── CampaignCreationPage.jsx          # Depends on: services/api, utils/{dateTime,recipientHelpers}
-    ├── CampaignsPage.jsx                 # Depends on: components/campaigns/{CampaignCard,CampaignNoticeBanner}
-    ├── CampaignDetailPage.jsx            # Depends on: components/campaigns/{CampaignNoticeBanner,CampaignStatsGrid}, components/common/StatusBadge, utils/{campaignStatus,dateTime}
-    ├── TemplatePage.jsx                  # Depends on: services/api
-    ├── AnalyticsPage.jsx                 # Depends on: services/api
-    ├── EmailViewPage.jsx                 # Depends on: react, lucide-react
-    └── InboxPage.jsx                     # Depends on: ./EmailViewPage, components/emails/{InboxToolbar,EmailListView}
-```
-
-The dependency graph is strictly acyclic (`main.jsx -> App.jsx -> {pages, hooks, components} -> services/utils -> constants`):
+Strict acyclic graph (`main.jsx -> App.jsx -> {pages, hooks, components} -> services/utils -> constants`):
 - Only `frontend/main.jsx` may import `frontend/App.jsx`.
-- Domain hooks never import one another or `App.jsx`.
-- Components in `frontend/components/` never import from `frontend/pages/`, `frontend/hooks/`, or `frontend/App.jsx`.
+- Domain hooks never import sibling domain hooks or receive `setCurrentPage`.
+- Shared components in `frontend/components/` never call `apiRequest()` and never import from `pages/`, `hooks/`, or `App.jsx`.
 
-## 5. Development, Build & Test Commands
+## 4. Development, Build & Test Commands
 
 Run from the repository root:
 
 ```bash
-# Start local Vite dev server on http://localhost:3000 (proxies /api -> http://localhost:5001)
-npm run dev
+npm run dev          # Vite dev server on http://localhost:3000 (proxies /api -> :5001)
+npm run build        # Production bundle into dist/
+npm run test:hooks   # 27 mounted jsdom hook tests (hooks_checkpoint1 & hooks_checkpoint2)
+npm run test:app     # 4 mounted jsdom MailCo coordinator integration tests (app_integration.test.jsx)
 
-# Build production bundle into dist/
-npm run build
-
-# Run mounted jsdom hook suites (Checkpoints 1 & 2)
-npm run test:hooks
-
-# Run mounted jsdom App coordinator integration suite (frontend/App.jsx)
-npm run test:app
-
-# Run Node + esbuild + SSR + Flask contract regression suites
 node tests/frontend/test_api_service.mjs
 node tests/frontend/test_recipients_and_email_utils.mjs
 node tests/frontend/test_pages_rendering.mjs
 node tests/frontend/test_scheduled_campaigns_fe.mjs
 ```
 
-## 6. Extending Safely
+## 5. Extending Safely
 
-- Keep all HTTP `fetch()` calls centralized inside `frontend/services/api.js` so `X-MailCo-Token` acquisition, caching, and `403` token-rotation retry apply uniformly.
-- Domain hooks in `frontend/hooks/` must never import sibling domain hooks or accept `setCurrentPage`; pass explicit callbacks or boolean flags from `frontend/App.jsx` and read callbacks via `useLatest`.
-- Components in `frontend/components/` must remain prop-driven and must never import from `frontend/pages/`, `frontend/hooks/`, or `frontend/App.jsx`.
+Follow the step-by-step checklists in [docs/FRONTEND_ARCHITECTURE.md §10](../docs/FRONTEND_ARCHITECTURE.md#10-developer-extension-guide) when adding pages, shared components, domain hooks, API consumers, or pure utilities.

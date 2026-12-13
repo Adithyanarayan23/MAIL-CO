@@ -115,7 +115,9 @@ MAIL-CO/
 │       ├── recipients.py      # /api/recipients/upload
 │       ├── resume.py          # /api/resume/*
 │       └── templates.py       # /api/template
-├── frontend/                  # Modularized React frontend (Vite)
+├── docs/
+│   └── FRONTEND_ARCHITECTURE.md # Comprehensive frontend & API contract reference
+├── frontend/                  # Modularized React frontend (Vite) — see frontend/README.md
 │   ├── main.jsx               # Vite DOM bootstrap entry point
 │   ├── App.jsx                # Top-level MailCo coordinator
 │   ├── constants/             # Navigation & IANA timezone catalogs
@@ -128,5 +130,13 @@ MAIL-CO/
 ├── email_template.txt         # User-editable Jinja2 outreach template
 ├── requirements.txt           # Pinned backend runtime dependencies
 ├── requirements-dev.txt       # Pinned test/lint dependencies (pytest, ruff, black)
-└── tests/                     # Isolated pytest suite (tmp_path + mocked SMTP/OAuth)
+└── tests/                     # Backend pytest suite + frontend suites (see tests/frontend/README.md)
 ```
+
+---
+
+## 📚 Architecture & Testing Documentation
+
+- **Frontend Architecture & Maintainer Guide**: [docs/FRONTEND_ARCHITECTURE.md](docs/FRONTEND_ARCHITECTURE.md)
+- **Frontend Directory & Build Commands**: [frontend/README.md](frontend/README.md)
+- **Frontend Test Suites & Mocking Guide**: [tests/frontend/README.md](tests/frontend/README.md)

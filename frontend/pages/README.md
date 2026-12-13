@@ -1,37 +1,44 @@
 # Frontend Pages (`frontend/pages/`)
 
-## 1. Directory Purpose
+## 1. Purpose
 
-`frontend/pages/` contains the top-level React page views rendered inside MAIL-CO's main content pane (`<div className="flex-1 flex flex-col">`). Each file owns one distinct user workflow while keeping cross-page application state (`campaigns`, `emails`, `resume`, `gmailConnected`, `currentPage`) owned by the top-level `MailCo` coordinator.
+`frontend/pages/` contains the eight top-level React page views routed inside `MailCo`'s main workspace pane (`<div className="flex-1 flex flex-col">`). Cross-page domain state (`campaigns`, `emails`, `resume`, `gmailConnected`, `currentPage`) stays in `frontend/hooks/` and `frontend/App.jsx`, while page-local form/fetch state stays scoped to the owning view.
 
-## 2. Pages, Props, State Ownership, and Dependencies
+- **Architecture Reference**: [docs/FRONTEND_ARCHITECTURE.md §04](../../docs/FRONTEND_ARCHITECTURE.md#04-pages-shared-components--module-inventory)
+- **Parent Index**: [frontend/README.md](../README.md)
 
-| File | Exported Component(s) | Props | Local State vs App State | API & Module Dependencies |
-| :--- | :--- | :--- | :--- | :--- |
-| `ProfilePage.jsx` | `ProfilePage` (named + default) | `resume`, `resumeLoading`, `onResumeUpload`, `onResumeRemove` | Stateless presentational view; `resume` and `resumeLoading` owned by `MailCo`. | `lucide-react` |
-| `CampaignCreationPage.jsx` | `CampaignCreationPage` (named + default) | `onCreateCampaign`, `onCancel`, `resume`, `isSubmitting`, `initialDeliveryMode`, `initialScheduleDate`, `initialScheduleTime`, `initialScheduledTimezone` | **Local form state**: `campaignName`, `recipients`, `recipientRecords`, `attachResume`, `uploadedFile`, `uploading`, `deliveryMode`, `scheduledTimezone`, `scheduleDate`, `scheduleTime`, `formError`. Submission lock owned by `MailCo`. | `POST /api/recipients/upload` via `../services/api.js`; `../utils/dateTime.js`; `../utils/recipientHelpers.js` |
-| `CampaignsPage.jsx` | `CampaignsPage` (named + default) | `campaigns`, `campaignsLoading`, `resume`, `campaignNotice`, `onDismissNotice`, `actionCampaignId`, `actionType`, `onRefresh`, `onNewCampaign`, `onSelectCampaign`, `onSendCampaign`, `onCancelCampaign` | Stateless view; list, polling, and mutation locks owned by `MailCo`. | `../components/campaigns/CampaignNoticeBanner.jsx`, `../utils/campaignStatus.js`, `../utils/dateTime.js` |
-| `CampaignDetailPage.jsx` | `CampaignDetailView` (regression-compatible named + default), `CampaignDetailPage` | `campaign`, `resume`, `campaignNotice`, `onDismissNotice`, `actionCampaignId`, `actionType`, `onBack`, `onRefresh`, `onSendCampaign`, `onCancelCampaign`, `onDeleteCampaign` | Stateless view; computes derived progress percentage and `deliveryByEmail` lookup from `campaign`. | `../components/campaigns/CampaignNoticeBanner.jsx`, `../utils/campaignStatus.js`, `../utils/dateTime.js` |
-| `TemplatePage.jsx` | `TemplatePage` (named + default) | None | **Local state**: `content`, `loading`, `saving` (fetches template on mount). | `GET /api/template`, `POST /api/template` via `../services/api.js` |
-| `AnalyticsPage.jsx` | `AnalyticsPage` (named + default) | `campaigns` | **Local state**: `analytics` KPI object loaded on mount; recent activity list derived from `campaigns`. | `GET /api/analytics` via `../services/api.js` |
-| `EmailViewPage.jsx` | `EmailViewPage` (named + default) | `selectedEmail`, `onBack`, `onToggleRead`, `onToggleStar` | Stateless reader view; `selectedEmail` and star/read mutations owned by `MailCo`. | `lucide-react` |
-| `InboxPage.jsx` | `InboxPage` (named + default) | `selectedEmail`, `filteredEmails`, `activeFolder`, `searchQuery`, `onSearchQueryChange`, `gmailConnected`, `gmailEmail`, `syncing`, `onConnectGmail`, `onSyncEmails`, `onEmailClick`, `onBack`, `onToggleRead`, `onToggleStar`, `onRefreshEmails` | Stateless workspace router switching between `EmailViewPage` and the Gmail sync/search header + `EmailListView` (wrapped in a Fragment to preserve parent flex layout). | `./EmailViewPage.jsx`, `../components/emails/EmailListView.jsx` |
+## 2. File Inventory, State Scope & Dependencies
 
-## 3. Shared Component Dependencies
+| File | Lines | Exports | Local vs. Coordinator State | Internal Dependencies |
+| :--- | ---: | :--- | :--- | :--- |
+| `InboxPage.jsx` | 101 | `InboxPage` (named + default) | Stateless router switching between `EmailViewPage` and `<>` (`InboxToolbar` + `EmailListView`). | `./EmailViewPage.jsx`, `../components/emails/{InboxToolbar,EmailListView}.jsx` |
+| `EmailViewPage.jsx` | 135 | `EmailViewPage` (named + default) | Stateless single-email reader (`selectedEmail`, star/read callbacks from `MailCo`). | `lucide-react` |
+| `ProfilePage.jsx` | 123 | `ProfilePage` (named + default) | Stateless PDF resume upload/replace/remove view (`resume`, `resumeLoading` from `MailCo`). | `lucide-react` |
+| `CampaignsPage.jsx` | 120 | `CampaignsPage` (named + default) | Stateless campaigns list dashboard (`campaigns`, `campaignNotice`, `campaignAction` from `MailCo`). | `../components/campaigns/{CampaignCard,CampaignNoticeBanner}.jsx` |
+| `CampaignDetailPage.jsx` | 337 | `CampaignDetailView` (named + default), `CampaignDetailPage` | Stateless detail view; computes derived progress `%` and lowercase `deliveryByEmail` lookup. | `../components/campaigns/{CampaignNoticeBanner,CampaignStatsGrid}.jsx`, `../components/common/StatusBadge.jsx`, `../utils/{campaignStatus,dateTime}.js` |
+| `CampaignCreationPage.jsx` | 540 | `CampaignCreationPage` (named + default) | **Page-local state**: `campaignName`, `recipients`, `recipientRecords`, `attachResume`, `uploadedFile`, `uploading`, `deliveryMode`, `scheduledTimezone`, `scheduleDate`, `scheduleTime`, `formError`. Submission lock (`isSubmitting`) from `MailCo`. | `POST /api/recipients/upload` via `../services/api.js`, `../utils/{dateTime,recipientHelpers}.js` |
+| `TemplatePage.jsx` | 131 | `TemplatePage` (named + default) | **Page-local state**: `content`, `loading`, `saving` (loads template on mount). | `GET /api/template`, `POST /api/template` via `../services/api.js` |
+| `AnalyticsPage.jsx` | 136 | `AnalyticsPage` (named + default) | **Page-local state**: `analytics` KPI object loaded on mount; recent activity derived from `campaigns` prop. | `GET /api/analytics` via `../services/api.js`, `lucide-react` |
 
-To prevent circular imports back to `frontend/App.jsx`, the shared sub-views directly rendered by pages live in `frontend/components/`:
-- `frontend/components/campaigns/CampaignNoticeBanner.jsx` (used by `CampaignsPage` and `CampaignDetailPage`)
-- `frontend/components/emails/EmailListView.jsx` (used by `InboxPage`)
+## 3. Dependency Boundaries
+
+- Pages may import shared components from `../components/*`, utilities from `../utils/*`, and `apiRequest` from `../services/api.js` (never raw `fetch()`).
+- Pages must never import domain hooks (`../hooks/*`), `../App.jsx`, or `../main.jsx`.
 
 ## 4. Relevant Tests
 
-- `node tests/frontend/test_scheduled_campaigns_fe.mjs` — SSR rendering and prop-state tests for `CampaignCreationPage`, `CampaignsPage`, and `CampaignDetailView`.
-- `node tests/frontend/test_pages_rendering.mjs` — SSR rendering coverage across all 8 extracted pages (`ProfilePage`, `InboxPage`, `EmailViewPage`, `TemplatePage`, `AnalyticsPage`, `CampaignCreationPage`, `CampaignsPage`, and `CampaignDetailView`).
+Run from the repository root (see [tests/frontend/README.md](../../tests/frontend/README.md)):
 
-## 5. How to Add a New Page Safely
+```bash
+node tests/frontend/test_pages_rendering.mjs
+node tests/frontend/test_scheduled_campaigns_fe.mjs
+npm run test:app
+```
 
-1. Create `frontend/pages/<NewPageName>.jsx` with the standard module header banner, numbered sections, and named + default exports.
-2. Route all HTTP calls through `apiRequest` from `../services/api.js` (never raw `fetch()`).
-3. Add a navigation entry to `MENU_ITEMS` in `frontend/constants/navigation.js`.
-4. Import the page in `frontend/App.jsx` and add its `currentPage === '<page-id>'` branch inside `renderPage()`.
-5. Add rendering and regression assertions under `tests/frontend/`.
+## 5. Adding a New Page Safely
+
+1. Create `frontend/pages/<NewPageName>.jsx` with numbered sections and named + default exports.
+2. Route any HTTP calls through `apiRequest` from `../services/api.js`.
+3. Add a sidebar entry to `MENU_ITEMS` in `frontend/constants/navigation.js`.
+4. Import the page in `frontend/App.jsx` and add its `currentPage === '<page-id>'` branch in `renderPage()`.
+5. Add SSR assertions in `tests/frontend/test_pages_rendering.mjs`, component-isolation entry in `tests/frontend/test_api_service.mjs`, and navigation coverage in `tests/frontend/app_integration.test.jsx`.

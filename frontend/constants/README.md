@@ -2,25 +2,35 @@
 
 ## 1. Purpose
 
-Stores static, read-only configuration tables shared across the MAIL-CO frontend so components and utilities do not hardcode navigation metadata or timezone catalogs inline.
+Stores static, read-only configuration tables shared across the MAIL-CO frontend so hooks, components, and utilities never hardcode sidebar navigation items or timezone catalogs inline.
 
-## 2. Files and Responsibilities
+- **Architecture Reference**: [docs/FRONTEND_ARCHITECTURE.md §08](../../docs/FRONTEND_ARCHITECTURE.md#08-utilities--constants-reference)
+- **Parent Index**: [frontend/README.md](../README.md)
 
-| File | Exports | Responsibilities |
-| :--- | :--- | :--- |
-| `navigation.js` | `MENU_ITEMS`, `MAIL_FOLDER_DEFINITIONS` | Declares top-level sidebar navigation entries (`id`, `name`, `icon`, `page`) and mailbox folder definitions (`id`, `name`, `icon`). |
-| `timezones.js` | `LEGACY_TIMEZONE_ALIASES`, `PREFERRED_TIMEZONES` | Maps deprecated browser IANA timezone names (e.g., `Asia/Calcutta` → `Asia/Kolkata`) and lists priority IANA zones shown first in timezone dropdowns. |
+## 2. File Inventory & Responsibilities
 
-## 3. Dependencies & Usage
+| File | Lines | Exports | Responsibilities |
+| :--- | ---: | :--- | :--- |
+| `navigation.js` | 42 | `MENU_ITEMS`, `MAIL_FOLDER_DEFINITIONS` | Declares top-level sidebar navigation entries (`id`, `name`, `icon`, `page`) and static mailbox folder definitions (`id`, `name`, `icon`). |
+| `timezones.js` | 44 | `LEGACY_TIMEZONE_ALIASES`, `PREFERRED_TIMEZONES` | Maps deprecated browser IANA timezone names (`Asia/Calcutta` → `Asia/Kolkata`) and lists 13 priority IANA zones surfaced first in timezone selectors. |
 
-- `navigation.js` imports icon components from `lucide-react` and is consumed by the root `MailCo` shell (and later `Sidebar.jsx`). Dynamic folder badge counts and click handlers are intentionally computed at render time from live email state rather than stored here.
-- `timezones.js` has zero external dependencies and is consumed by `frontend/utils/dateTime.js`.
+## 3. Dependency Boundaries
+
+- `navigation.js` imports icon components from `lucide-react` and is consumed by `frontend/App.jsx` (`MENU_ITEMS`) and `frontend/hooks/useEmails.js` (`MAIL_FOLDER_DEFINITIONS`). Dynamic folder counts and click callbacks remain in hook/coordinator state.
+- `timezones.js` has zero imports and is consumed exclusively by `frontend/utils/dateTime.js`.
+- Modules in `frontend/constants/` must never import from `services/`, `utils/`, `hooks/`, `components/`, `pages/`, or `App.jsx`.
 
 ## 4. Relevant Tests
 
-- `node tests/frontend/test_scheduled_campaigns_fe.mjs` (verifies `Asia/Calcutta` → `Asia/Kolkata` alias normalization and preferred timezone ordering).
+Run from the repository root (see [tests/frontend/README.md](../../tests/frontend/README.md)):
 
-## 5. How to Extend Safely
+```bash
+node tests/frontend/test_scheduled_campaigns_fe.mjs
+npm run test:hooks
+npm run test:app
+```
 
-- When adding a new top-level page, append an entry to `MENU_ITEMS` in `navigation.js` and register the corresponding view branch in the application page router.
-- When adding a legacy timezone alias, ensure the target canonical identifier is accepted by Python's `zoneinfo.ZoneInfo` on the backend.
+## 5. Extending Safely
+
+- To add a new top-level page, append an entry to `MENU_ITEMS` in `navigation.js` and add its `renderPage()` branch in `frontend/App.jsx`.
+- To add a legacy timezone alias, verify the target canonical identifier is accepted by Python's `zoneinfo.ZoneInfo` on the backend.

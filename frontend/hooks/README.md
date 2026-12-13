@@ -6,18 +6,22 @@
 
 Keeping domain state inside independent hooks leaves the root application coordinator (`frontend/App.jsx`) responsible strictly for top-level `currentPage` navigation, initial mount bootstrapping, and prop wiring between hooks, shared components, and page views.
 
-## 2. State Ownership & Dependencies
+- **Full State, Lifecycle & Concurrency Reference**: [docs/FRONTEND_ARCHITECTURE.md §03](../../docs/FRONTEND_ARCHITECTURE.md#03-state-management--custom-hooks) & [§07](../../docs/FRONTEND_ARCHITECTURE.md#07-concurrency--lifecycle-protection)
+- **Frontend Test Guide**: [tests/frontend/README.md](../../tests/frontend/README.md)
+- **Parent Index**: [frontend/README.md](../README.md)
+
+## 2. File Inventory, State Ownership & Dependencies
 
 No domain hook ever imports another domain hook or receives `setCurrentPage`. Cross-domain side effects (such as reloading Sent/Inbox emails after Gmail sync, one-off compose send, or campaign delivery, or navigating back to `'campaigns'` after creating a campaign) flow exclusively through coordinator-injected callbacks read via `useLatest`.
 
-| Hook File | Owned State & Refs | Direct Dependencies | Injected Coordinator Inputs |
-| :--- | :--- | :--- | :--- |
-| `useLatest.js` | `ref` (`{ current: T }`) | `react` (`useEffect`, `useLayoutEffect`, `useRef`) | `value` (any latest prop, callback, or snapshot) |
-| `useResume.js` | `resume`, `resumeLoading`, `isMountedRef` | `react`, `../services/api.js`, `./useLatest.js` | None |
-| `useEmails.js` | `activeFolder`, `selectedEmail`, `emails`, `searchQuery`, `isMountedRef` + derived `folderCounts`, `folders`, `filteredEmails` | `react`, `../constants/navigation.js`, `../services/api.js`, `../utils/emailHelpers.js`, `./useLatest.js` | None |
-| `useGmail.js` | `gmailConnected`, `gmailEmail`, `syncing`, `isMountedRef` | `react`, `../services/api.js`, `./useLatest.js` | `{ refreshEmails, navigateToUrl }` |
-| `useCompose.js` | `isComposeOpen`, `composeMinimized`, `composeTo`, `composeSubject`, `composeBody`, `composeAttachments`, `sending`, `fileInputRef`, `isMountedRef` | `react`, `../services/api.js`, `./useLatest.js` | `{ refreshEmails }` |
-| `useCampaigns.js` | `campaigns`, `selectedCampaign`, `campaignsLoading`, `campaignAction`, `campaignNotice`, `isMountedRef`, `lifecycleGenRef`, `actionLockRef`, `prevCampaignSnapRef`, `suppressNextAutoEmailSyncRef`, `campaignRefreshControllerRef` + derived `hasLiveScheduledOrSending`, `activeSelectedCampaign` | `react`, `../services/api.js`, `../services/campaignRefresh.js`, `../utils/campaignStatus.js`, `../utils/dateTime.js`, `./useLatest.js` | `{ refreshEmails, isPollingEnabled, onCampaignCreated }` |
+| Hook File | Lines | Owned State & Refs | Direct Dependencies | Injected Coordinator Inputs |
+| :--- | ---: | :--- | :--- | :--- |
+| `useLatest.js` | 30 | `ref` (`{ current: T }`) | `react` (`useEffect`, `useLayoutEffect`, `useRef`) | `value` (any latest prop, callback, or snapshot) |
+| `useResume.js` | 146 | `resume`, `resumeLoading`, `isMountedRef` | `react`, `../services/api.js`, `./useLatest.js` | None |
+| `useEmails.js` | 229 | `activeFolder`, `selectedEmail`, `emails`, `searchQuery`, `isMountedRef` + derived `folderCounts`, `folders`, `filteredEmails` | `react`, `../constants/navigation.js`, `../services/api.js`, `../utils/emailHelpers.js`, `./useLatest.js` | None |
+| `useGmail.js` | 128 | `gmailConnected`, `gmailEmail`, `syncing`, `isMountedRef` | `react`, `../services/api.js`, `./useLatest.js` | `{ refreshEmails, navigateToUrl }` |
+| `useCompose.js` | 177 | `isComposeOpen`, `composeMinimized`, `composeTo`, `composeSubject`, `composeBody`, `composeAttachments`, `sending`, `fileInputRef`, `isMountedRef` | `react`, `../services/api.js`, `./useLatest.js` | `{ refreshEmails }` |
+| `useCampaigns.js` | 616 | `campaigns`, `selectedCampaign`, `campaignsLoading`, `campaignAction`, `campaignNotice`, `isMountedRef`, `lifecycleGenRef`, `actionLockRef`, `prevCampaignSnapRef`, `suppressNextAutoEmailSyncRef`, `campaignRefreshControllerRef` + derived `hasLiveScheduledOrSending`, `activeSelectedCampaign` | `react`, `../services/api.js`, `../services/campaignRefresh.js`, `../utils/campaignStatus.js`, `../utils/dateTime.js`, `./useLatest.js` | `{ refreshEmails, isPollingEnabled, onCampaignCreated }` |
 
 ## 3. Public Interfaces
 
@@ -84,10 +88,11 @@ No domain hook ever imports another domain hook or receives `setCurrentPage`. Cr
 
 ## 5. Relevant Tests
 
-Run the mounted jsdom hook suites from the repository root:
+Run the mounted jsdom hook and coordinator suites from the repository root:
 
 ```bash
 npm run test:hooks
+npm run test:app
 # Or target individual checkpoint files directly:
 npx vitest run tests/frontend/hooks_checkpoint1.test.jsx --environment jsdom
 npx vitest run tests/frontend/hooks_checkpoint2.test.jsx --environment jsdom
@@ -102,7 +107,12 @@ node tests/frontend/test_pages_rendering.mjs
 node tests/frontend/test_scheduled_campaigns_fe.mjs
 ```
 
-## 6. Deferred Limitations (Recorded for Phase 2 & Repository-Wide Audit)
+## 6. Extending Safely
+
+- Never import another domain hook (`useResume`, `useEmails`, `useGmail`, `useCompose`, `useCampaigns`) or accept `setCurrentPage`; pass cross-domain callbacks/flags from `frontend/App.jsx` and read callbacks through `useLatest`.
+- Guard post-`await` UI updates with lifecycle generation tracking (`lifecycleGenRef` + `isMountedRef`) and protect mutations with a synchronous token-owned `useRef` lock before the first `await`.
+
+## 7. Deferred Limitations (Recorded for Phase 2 & Repository-Wide Audit)
 
 - **Same-tab `Stop Sending` during synchronous send**: Because `POST /api/campaigns/:id/send` currently executes synchronously over a single HTTP request and holds `actionLockRef` (`type: 'sending'`) until the response returns, `Stop Sending` (`handleCancelCampaign`) is blocked in the initiating tab while that request is in flight. To be addressed when campaign sending moves to Phase 2 background execution.
 - **Frontend lock vs. backend idempotency**: `actionLockRef` prevents same-tab double-submits and overlapping UI mutations; it does not replace server-side idempotency, status transition guards (`409 Conflict`), or scheduler/sender locking across tabs and processes.
