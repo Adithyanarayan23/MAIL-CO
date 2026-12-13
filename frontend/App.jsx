@@ -1,91 +1,42 @@
 // ============================================================
-// MODULE: MAIL-CO Transitional Root Frontend Coordinator
+// MODULE: MAIL-CO Application Coordinator (frontend/App.jsx)
 // ============================================================
 // PURPOSE:
-// Coordinates top-level application navigation, hook composition,
-// sidebar layout, and the floating compose modal while delegating
-// domain state to frontend/hooks/* and views to frontend/pages/*.
+// Top-level React application coordinator owning page-level
+// navigation, hook composition, initial mount bootstrapping,
+// cross-domain callback wiring, and shell layout rendering
+// (Sidebar, active page view, and floating ComposeModal).
 //
-// TRANSITIONAL NOTE (Subphase D):
-// - Services, constants, and utilities live in frontend/{services,constants,utils}/
-// - Page components live in frontend/pages/
-// - Shared UI components (Sidebar, ComposeModal, StatusBadge, CampaignCard,
-//   CampaignStatsGrid, CampaignNoticeBanner, InboxToolbar, EmailListView)
-//   live in frontend/components/
-// - Custom domain & lifecycle hooks (useLatest, useResume, useEmails,
-//   useGmail, useCompose, useCampaigns) live in frontend/hooks/
-// - Entry-point migration to frontend/App.jsx is scheduled for Subphase E.
+// RESPONSIBILITIES:
+// - Own top-level `currentPage` navigation state
+// - Compose domain hooks (`useEmails`, `useResume`, `useCampaigns`,
+//   `useGmail`, `useCompose`) and wire cross-domain callbacks
+// - Bootstrap resume, campaigns, Gmail OAuth status, and mailbox
+//   records on initial mount
+// - Route the active content pane across the 8 page components
 // ============================================================
 
-// SECTION 01: Imports and Transitional Re-Exports
+// SECTION 01: Imports
 
 import React, { useEffect, useState } from 'react';
 
-import { ComposeModal } from './frontend/components/emails/ComposeModal.jsx';
-import { Sidebar } from './frontend/components/layout/Sidebar.jsx';
-import { MENU_ITEMS } from './frontend/constants/navigation.js';
-import { useCampaigns } from './frontend/hooks/useCampaigns.js';
-import { useCompose } from './frontend/hooks/useCompose.js';
-import { useEmails } from './frontend/hooks/useEmails.js';
-import { useGmail } from './frontend/hooks/useGmail.js';
-import { useResume } from './frontend/hooks/useResume.js';
-import { AnalyticsPage } from './frontend/pages/AnalyticsPage.jsx';
-import { CampaignCreationPage } from './frontend/pages/CampaignCreationPage.jsx';
-import {
-  CampaignDetailPage,
-  CampaignDetailView,
-} from './frontend/pages/CampaignDetailPage.jsx';
-import { CampaignsPage } from './frontend/pages/CampaignsPage.jsx';
-import { EmailViewPage } from './frontend/pages/EmailViewPage.jsx';
-import { InboxPage } from './frontend/pages/InboxPage.jsx';
-import { ProfilePage } from './frontend/pages/ProfilePage.jsx';
-import { TemplatePage } from './frontend/pages/TemplatePage.jsx';
-import {
-  createCampaignRefreshController,
-  executeCancelCampaignAction,
-} from './frontend/services/campaignRefresh.js';
-import {
-  buildCampaignSnapshotMap,
-  getCampaignStatusMeta,
-  getRecipientDeliveryMeta,
-  shouldRefreshEmailsOnCampaignUpdate,
-} from './frontend/utils/campaignStatus.js';
-import {
-  detectUserTimezone,
-  formatCampaignSchedule,
-  getAvailableTimezones,
-  getDefaultScheduleInputs,
-  isValidTimezoneId,
-  normalizeTimezoneId,
-  resolveScheduledDateTime,
-} from './frontend/utils/dateTime.js';
+import { ComposeModal } from './components/emails/ComposeModal.jsx';
+import { Sidebar } from './components/layout/Sidebar.jsx';
+import { MENU_ITEMS } from './constants/navigation.js';
+import { useCampaigns } from './hooks/useCampaigns.js';
+import { useCompose } from './hooks/useCompose.js';
+import { useEmails } from './hooks/useEmails.js';
+import { useGmail } from './hooks/useGmail.js';
+import { useResume } from './hooks/useResume.js';
+import { AnalyticsPage } from './pages/AnalyticsPage.jsx';
+import { CampaignCreationPage } from './pages/CampaignCreationPage.jsx';
+import { CampaignDetailView } from './pages/CampaignDetailPage.jsx';
+import { CampaignsPage } from './pages/CampaignsPage.jsx';
+import { InboxPage } from './pages/InboxPage.jsx';
+import { ProfilePage } from './pages/ProfilePage.jsx';
+import { TemplatePage } from './pages/TemplatePage.jsx';
 
-export {
-  AnalyticsPage,
-  buildCampaignSnapshotMap,
-  CampaignCreationPage,
-  CampaignDetailPage,
-  CampaignDetailView,
-  CampaignsPage,
-  createCampaignRefreshController,
-  detectUserTimezone,
-  EmailViewPage,
-  executeCancelCampaignAction,
-  formatCampaignSchedule,
-  getAvailableTimezones,
-  getCampaignStatusMeta,
-  getDefaultScheduleInputs,
-  getRecipientDeliveryMeta,
-  InboxPage,
-  isValidTimezoneId,
-  normalizeTimezoneId,
-  ProfilePage,
-  resolveScheduledDateTime,
-  shouldRefreshEmailsOnCampaignUpdate,
-  TemplatePage,
-};
-
-// SECTION 02: Root Application Component and Hook Composition
+// SECTION 02: Root Application Coordinator and Hook Composition
 
 export default function MailCo() {
   const [currentPage, setCurrentPage] = useState('inbox');
@@ -182,7 +133,7 @@ export default function MailCo() {
     loadEmails();
   }, [loadResume, loadCampaigns, checkGmailStatus, loadEmails]);
 
-  // SECTION 04: Page Routing and Shell Layout Rendering
+  // SECTION 04: Page Routing, Navigation Handlers, and Shell Layout
 
   const renderPage = () => {
     if (currentPage === 'profile') {

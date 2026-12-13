@@ -2,12 +2,12 @@
   "name": "mail-co-frontend",
   "version": "1.0.0",
   "description": "MAIL-CO Frontend - Email Campaign Management System",
-  "main": "frontend.jsx",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test:hooks": "vitest run tests/frontend/hooks_checkpoint1.test.jsx tests/frontend/hooks_checkpoint2.test.jsx --environment jsdom"
+    "test:hooks": "vitest run tests/frontend/hooks_checkpoint1.test.jsx tests/frontend/hooks_checkpoint2.test.jsx --environment jsdom",
+    "test:app": "vitest run tests/frontend/app_integration.test.jsx --environment jsdom"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.87.1",

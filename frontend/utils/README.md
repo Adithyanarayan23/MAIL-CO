@@ -17,7 +17,7 @@ Contains pure, deterministic, framework-agnostic helper functions for timezone/D
 
 - `dateTime.js` imports `LEGACY_TIMEZONE_ALIASES` and `PREFERRED_TIMEZONES` from `../constants/timezones.js` and uses standard `Intl.DateTimeFormat`.
 - `campaignStatus.js`, `emailHelpers.js`, and `recipientHelpers.js` have zero imports.
-- Consumed by `CampaignCreationPage`, `CampaignsPage`, `CampaignDetailView`, and `MailCo` inside `frontend.jsx`.
+- Consumed by `CampaignCreationPage`, `CampaignsPage`, `CampaignDetailView`, `CampaignCard`, and domain hooks (`useEmails`, `useCampaigns`).
 
 ## 4. Relevant Tests
 

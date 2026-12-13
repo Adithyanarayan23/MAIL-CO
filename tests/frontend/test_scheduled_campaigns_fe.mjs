@@ -19,8 +19,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
-const FRONTEND_PATH = path.join(REPO_ROOT, 'frontend.jsx');
-const USE_CAMPAIGNS_PATH = path.join(REPO_ROOT, 'frontend', 'hooks', 'useCampaigns.js');
+const FRONTEND_DIR = path.join(REPO_ROOT, 'frontend');
+const USE_CAMPAIGNS_PATH = path.join(FRONTEND_DIR, 'hooks', 'useCampaigns.js');
 
 function collectFrontendFiles(dir) {
   const out = [];
@@ -36,9 +36,7 @@ function collectFrontendFiles(dir) {
 // ============================================================================
 // 1. Static Architecture & UI Hygiene Checks
 // ============================================================================
-const allSources = [FRONTEND_PATH, ...collectFrontendFiles(path.join(REPO_ROOT, 'frontend'))].map(
-  (p) => fs.readFileSync(p, 'utf8')
-);
+const allSources = collectFrontendFiles(FRONTEND_DIR).map((p) => fs.readFileSync(p, 'utf8'));
 const combinedSrc = allSources.join('\n');
 const campaignHookSrc = fs.readFileSync(USE_CAMPAIGNS_PATH, 'utf8');
 
@@ -71,7 +69,7 @@ assert.ok(
 console.log('PASS [1. Static Hygiene]: Single apiRequest fetch, passive-only poll timer, and no duplicate Send Now alert');
 
 // ============================================================================
-// 2. Transpile frontend.jsx (and imported frontend/* modules) into os.tmpdir()
+// 2. Transpile canonical frontend/* modules into os.tmpdir()
 // ============================================================================
 const esbuildPath = path.join(REPO_ROOT, 'node_modules', 'esbuild', 'lib', 'main.js');
 const reactUrl = pathToFileURL(path.join(REPO_ROOT, 'node_modules', 'react', 'index.js')).href;
@@ -83,11 +81,28 @@ const esbuild = await import(pathToFileURL(esbuildPath).href);
 const React = (await import(reactUrl)).default;
 const ReactDOMServer = (await import(reactDomServerUrl)).default;
 
+const canonicalEntry = path.join(
+  os.tmpdir(),
+  `.tmp_mailco_step3_entry_${process.pid}_${Date.now()}.jsx`
+);
 const compiledOut = path.join(os.tmpdir(), `.tmp_mailco_step3_bundle_${process.pid}_${Date.now()}.mjs`);
+fs.writeFileSync(
+  canonicalEntry,
+  [
+    `export { normalizeTimezoneId, isValidTimezoneId, resolveScheduledDateTime, formatCampaignSchedule } from ${JSON.stringify(path.join(FRONTEND_DIR, 'utils', 'dateTime.js'))};`,
+    `export { getCampaignStatusMeta, getRecipientDeliveryMeta, buildCampaignSnapshotMap, shouldRefreshEmailsOnCampaignUpdate } from ${JSON.stringify(path.join(FRONTEND_DIR, 'utils', 'campaignStatus.js'))};`,
+    `export { createCampaignRefreshController, executeCancelCampaignAction } from ${JSON.stringify(path.join(FRONTEND_DIR, 'services', 'campaignRefresh.js'))};`,
+    `export { CampaignCreationPage } from ${JSON.stringify(path.join(FRONTEND_DIR, 'pages', 'CampaignCreationPage.jsx'))};`,
+    `export { CampaignsPage } from ${JSON.stringify(path.join(FRONTEND_DIR, 'pages', 'CampaignsPage.jsx'))};`,
+    `export { CampaignDetailView } from ${JSON.stringify(path.join(FRONTEND_DIR, 'pages', 'CampaignDetailPage.jsx'))};`,
+  ].join('\n'),
+  'utf8'
+);
+
 let feModule;
 try {
   await esbuild.build({
-    entryPoints: [FRONTEND_PATH],
+    entryPoints: [canonicalEntry],
     outfile: compiledOut,
     bundle: true,
     format: 'esm',
@@ -112,8 +127,10 @@ try {
 
   feModule = await import(pathToFileURL(compiledOut).href);
 } finally {
+  fs.rmSync(canonicalEntry, { force: true });
   fs.rmSync(compiledOut, { force: true });
 }
+assert.equal(fs.existsSync(canonicalEntry), false, 'Temporary canonical entry must be cleaned up');
 assert.equal(fs.existsSync(compiledOut), false, 'Temporary bundle must be cleaned up');
 
 const {
@@ -132,7 +149,7 @@ const {
   CampaignDetailView,
 } = feModule;
 
-assert.equal(typeof getCampaignStatusMeta, 'function', 'Expected getCampaignStatusMeta re-export');
+assert.equal(typeof getCampaignStatusMeta, 'function', 'Expected canonical getCampaignStatusMeta export');
 
 // ============================================================================
 // 3. Date/Time, Timezone & DST Validation + API Payload Correctness

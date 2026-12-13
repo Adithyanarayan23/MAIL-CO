@@ -115,8 +115,16 @@ MAIL-CO/
 │       ├── recipients.py      # /api/recipients/upload
 │       ├── resume.py          # /api/resume/*
 │       └── templates.py       # /api/template
-├── frontend.jsx               # React UI
-├── main.jsx                   # Vite frontend entry point
+├── frontend/                  # Modularized React frontend (Vite)
+│   ├── main.jsx               # Vite DOM bootstrap entry point
+│   ├── App.jsx                # Top-level MailCo coordinator
+│   ├── constants/             # Navigation & IANA timezone catalogs
+│   ├── services/              # Centralized CSRF API client & refresh controller
+│   ├── utils/                 # Timezone/DST, status, email & recipient helpers
+│   ├── hooks/                 # Domain state & lifecycle hooks
+│   ├── components/            # Shared layout, campaign & email UI components
+│   └── pages/                 # Top-level page views
+├── index.html                 # Root HTML shell loading /frontend/main.jsx
 ├── email_template.txt         # User-editable Jinja2 outreach template
 ├── requirements.txt           # Pinned backend runtime dependencies
 ├── requirements-dev.txt       # Pinned test/lint dependencies (pytest, ruff, black)

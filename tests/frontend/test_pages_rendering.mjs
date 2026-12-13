@@ -2,8 +2,9 @@
 // TEST SUITE: Extracted Page Components SSR & Dependency Tests
 // ============================================================
 // Verifies server-side static markup rendering (ReactDOMServer),
-// transitional named re-exports on frontend.jsx, zero duplicate
-// definitions, and zero circular imports across frontend/pages/*.
+// permanent entry-point resolution (index.html -> frontend/main.jsx
+// -> frontend/App.jsx), canonical page exports, zero duplicate
+// definitions, and acyclic module boundaries across frontend/*.
 //
 // NOTE: These are Node + esbuild + ReactDOMServer SSR rendering
 // tests (not browser DOM interaction tests).
@@ -21,9 +22,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 const FRONTEND_DIR = path.join(REPO_ROOT, 'frontend');
-const ROOT_FRONTEND_JSX = path.join(REPO_ROOT, 'frontend.jsx');
+const APP_JSX_PATH = path.join(FRONTEND_DIR, 'App.jsx');
+const MAIN_JSX_PATH = path.join(FRONTEND_DIR, 'main.jsx');
+const INDEX_HTML_PATH = path.join(REPO_ROOT, 'index.html');
 
-// 1. Verify no file under frontend/ imports back from root frontend.jsx (acyclic boundary)
+// 1. Verify acyclic entry boundary: no module under frontend/ imports App.jsx except frontend/main.jsx
 function listCodeFiles(dir) {
   const out = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -34,16 +37,44 @@ function listCodeFiles(dir) {
   return out;
 }
 
+const resolvedMainPath = path.resolve(MAIN_JSX_PATH);
 for (const file of listCodeFiles(FRONTEND_DIR)) {
   const src = fs.readFileSync(file, 'utf8');
+  const relPath = path.relative(REPO_ROOT, file);
   assert.ok(
     !/from\s+['"][^'"]*frontend\.jsx['"]/.test(src),
-    `Circular import back to root frontend.jsx detected in ${path.relative(REPO_ROOT, file)}`
+    `Obsolete import of deleted root frontend.jsx detected in ${relPath}`
   );
+  assert.ok(
+    !/from\s+['"][^'"]*\/main(?:\.jsx)?['"]/.test(src),
+    `Circular import back into main.jsx detected in ${relPath}`
+  );
+  if (path.resolve(file) !== resolvedMainPath) {
+    assert.ok(
+      !/from\s+['"][^'"]*\/App(?:\.jsx)?['"]/.test(src),
+      `Only frontend/main.jsx may import App.jsx; violation detected in ${relPath}`
+    );
+  }
 }
-console.log('PASS [1. Acyclic Module Graph]: Zero imports from frontend/** back into root frontend.jsx');
 
-// 2. Bundle root frontend.jsx (exercising all page imports & re-exports) into os.tmpdir()
+const mainEntrySrc = fs.readFileSync(MAIN_JSX_PATH, 'utf8');
+assert.ok(
+  /from\s+['"]\.\/App\.jsx['"]/.test(mainEntrySrc),
+  'frontend/main.jsx must import App from ./App.jsx'
+);
+
+const indexHtmlSrc = fs.readFileSync(INDEX_HTML_PATH, 'utf8');
+assert.ok(
+  indexHtmlSrc.includes('src="/frontend/main.jsx"'),
+  'index.html must load /frontend/main.jsx'
+);
+assert.ok(
+  !indexHtmlSrc.includes('src="/main.jsx"') && !indexHtmlSrc.includes('frontend.jsx'),
+  'index.html must not reference legacy root main.jsx or frontend.jsx'
+);
+console.log('PASS [1. Acyclic Module Graph]: Only frontend/main.jsx imports App.jsx and index.html points to /frontend/main.jsx');
+
+// 2. Verify permanent entry-point resolution (frontend/main.jsx) & bundle canonical page/App modules into os.tmpdir()
 const esbuildPath = path.join(REPO_ROOT, 'node_modules', 'esbuild', 'lib', 'main.js');
 const reactUrl = pathToFileURL(path.join(REPO_ROOT, 'node_modules', 'react', 'index.js')).href;
 const reactDomServerUrl = pathToFileURL(
@@ -54,11 +85,50 @@ const esbuild = await import(pathToFileURL(esbuildPath).href);
 const React = (await import(reactUrl)).default;
 const ReactDOMServer = (await import(reactDomServerUrl)).default;
 
+const tmpMainCheckBundle = path.join(
+  os.tmpdir(),
+  `.tmp_mailco_main_entry_${process.pid}_${Date.now()}.mjs`
+);
+try {
+  await esbuild.build({
+    entryPoints: [MAIN_JSX_PATH],
+    outfile: tmpMainCheckBundle,
+    bundle: true,
+    format: 'esm',
+    platform: 'browser',
+    nodePaths: [path.join(REPO_ROOT, 'node_modules')],
+    define: {
+      'import.meta.env.VITE_API_BASE_URL': '"/api"',
+    },
+    external: ['react', 'react-dom', 'react-dom/client'],
+  });
+  assert.ok(fs.existsSync(tmpMainCheckBundle), 'Expected frontend/main.jsx bundle to build cleanly');
+} finally {
+  fs.rmSync(tmpMainCheckBundle, { force: true });
+}
+
+const tmpPagesEntry = path.join(os.tmpdir(), `.tmp_mailco_pages_entry_${process.pid}_${Date.now()}.jsx`);
 const tmpBundle = path.join(os.tmpdir(), `.tmp_mailco_pages_${process.pid}_${Date.now()}.mjs`);
+fs.writeFileSync(
+  tmpPagesEntry,
+  [
+    `export { default as MailCo } from ${JSON.stringify(APP_JSX_PATH)};`,
+    `export { ProfilePage } from ${JSON.stringify(path.join(FRONTEND_DIR, 'pages', 'ProfilePage.jsx'))};`,
+    `export { CampaignCreationPage } from ${JSON.stringify(path.join(FRONTEND_DIR, 'pages', 'CampaignCreationPage.jsx'))};`,
+    `export { CampaignsPage } from ${JSON.stringify(path.join(FRONTEND_DIR, 'pages', 'CampaignsPage.jsx'))};`,
+    `export { CampaignDetailView, CampaignDetailPage } from ${JSON.stringify(path.join(FRONTEND_DIR, 'pages', 'CampaignDetailPage.jsx'))};`,
+    `export { TemplatePage } from ${JSON.stringify(path.join(FRONTEND_DIR, 'pages', 'TemplatePage.jsx'))};`,
+    `export { AnalyticsPage } from ${JSON.stringify(path.join(FRONTEND_DIR, 'pages', 'AnalyticsPage.jsx'))};`,
+    `export { EmailViewPage } from ${JSON.stringify(path.join(FRONTEND_DIR, 'pages', 'EmailViewPage.jsx'))};`,
+    `export { InboxPage } from ${JSON.stringify(path.join(FRONTEND_DIR, 'pages', 'InboxPage.jsx'))};`,
+  ].join('\n'),
+  'utf8'
+);
+
 let mod;
 try {
   await esbuild.build({
-    entryPoints: [ROOT_FRONTEND_JSX],
+    entryPoints: [tmpPagesEntry],
     outfile: tmpBundle,
     bundle: true,
     format: 'esm',
@@ -82,11 +152,12 @@ try {
   });
   mod = await import(pathToFileURL(tmpBundle).href);
 } finally {
+  fs.rmSync(tmpPagesEntry, { force: true });
   fs.rmSync(tmpBundle, { force: true });
 }
 
 const {
-  default: MailCo,
+  MailCo,
   ProfilePage,
   CampaignCreationPage,
   CampaignsPage,

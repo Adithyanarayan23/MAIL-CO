@@ -19,7 +19,7 @@
 
 ## 3. Shared Component Dependencies
 
-To prevent circular imports back to root `frontend.jsx`, the two shared sub-views directly rendered by pages live in `frontend/components/`:
+To prevent circular imports back to `frontend/App.jsx`, the shared sub-views directly rendered by pages live in `frontend/components/`:
 - `frontend/components/campaigns/CampaignNoticeBanner.jsx` (used by `CampaignsPage` and `CampaignDetailPage`)
 - `frontend/components/emails/EmailListView.jsx` (used by `InboxPage`)
 
@@ -33,5 +33,5 @@ To prevent circular imports back to root `frontend.jsx`, the two shared sub-view
 1. Create `frontend/pages/<NewPageName>.jsx` with the standard module header banner, numbered sections, and named + default exports.
 2. Route all HTTP calls through `apiRequest` from `../services/api.js` (never raw `fetch()`).
 3. Add a navigation entry to `MENU_ITEMS` in `frontend/constants/navigation.js`.
-4. Import the page in the root application coordinator (`frontend.jsx` during Subphases B–D; `frontend/App.jsx` from Subphase E onward) and add its `currentPage === '<page-id>'` branch inside `renderPage()`.
+4. Import the page in `frontend/App.jsx` and add its `currentPage === '<page-id>'` branch inside `renderPage()`.
 5. Add rendering and regression assertions under `tests/frontend/`.

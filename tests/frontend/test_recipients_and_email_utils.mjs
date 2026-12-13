@@ -29,7 +29,7 @@ const creationPageSrc = fs.readFileSync(
   path.join(REPO_ROOT, 'frontend', 'pages', 'CampaignCreationPage.jsx'),
   'utf8'
 );
-const rootSrc = fs.readFileSync(path.join(REPO_ROOT, 'frontend.jsx'), 'utf8');
+const appSrc = fs.readFileSync(path.join(REPO_ROOT, 'frontend', 'App.jsx'), 'utf8');
 
 // 1. Verify recipientRecords state is preserved in CampaignCreationPage and legacy flattening map is absent
 assert.ok(
@@ -38,8 +38,8 @@ assert.ok(
 );
 assert.ok(
   !creationPageSrc.includes('const recipientList = data.recipients.map(r =>') &&
-    !rootSrc.includes('const recipientList = data.recipients.map(r =>'),
-  'Legacy flattening map must not reappear in CampaignCreationPage.jsx or frontend.jsx'
+    !appSrc.includes('const recipientList = data.recipients.map(r =>'),
+  'Legacy flattening map must not reappear in CampaignCreationPage.jsx or frontend/App.jsx'
 );
 
 // 2. Manual + CSV recipient merge, case-insensitive deduplication, and non-destructive metadata backfilling

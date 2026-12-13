@@ -14,7 +14,7 @@ Encapsulates stateful client-to-backend communication and asynchronous request c
 ## 3. Dependencies & Usage
 
 - Neither service imports React, keeping transport and concurrency logic decoupled from component lifecycles.
-- `frontend.jsx` (and upcoming domain hooks in Subphase D) imports `apiRequest` from `api.js` and wires `createCampaignRefreshController` / `executeCancelCampaignAction` to component state setters and `isMountedRef`.
+- Domain hooks in `frontend/hooks/` and page views in `frontend/pages/` import `apiRequest` from `api.js`, while `frontend/hooks/useCampaigns.js` wires `createCampaignRefreshController` (`refresh`, `invalidate`, `resetLifecycle`) and `executeCancelCampaignAction` to hook state and lifecycle refs.
 
 ## 4. Relevant Tests
 

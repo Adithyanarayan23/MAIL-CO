@@ -4,7 +4,7 @@
 
 `frontend/hooks/` owns MAIL-CO's React state, asynchronous API orchestration, lifecycle safety, and concurrency controls across five domain hooks (`useResume`, `useEmails`, `useGmail`, `useCompose`, `useCampaigns`) plus one shared ref-synchronization utility (`useLatest`).
 
-Keeping domain state inside independent hooks leaves the root application coordinator (`frontend.jsx` during Subphases A–D; `frontend/App.jsx` in Subphase E) responsible strictly for top-level `currentPage` navigation, initial mount bootstrapping, and prop wiring between hooks, shared components, and page views.
+Keeping domain state inside independent hooks leaves the root application coordinator (`frontend/App.jsx`) responsible strictly for top-level `currentPage` navigation, initial mount bootstrapping, and prop wiring between hooks, shared components, and page views.
 
 ## 2. State Ownership & Dependencies
 

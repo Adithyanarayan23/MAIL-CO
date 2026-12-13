@@ -16,8 +16,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
-const FRONTEND_JSX_PATH = path.join(REPO_ROOT, 'frontend.jsx');
 const FRONTEND_DIR = path.join(REPO_ROOT, 'frontend');
+const APP_JSX_PATH = path.join(FRONTEND_DIR, 'App.jsx');
+const MAIN_JSX_PATH = path.join(FRONTEND_DIR, 'main.jsx');
 const API_SERVICE_PATH = path.join(FRONTEND_DIR, 'services', 'api.js');
 
 function collectFrontendJsFiles(dir) {
@@ -34,10 +35,20 @@ function collectFrontendJsFiles(dir) {
   return results;
 }
 
-const allFrontendFiles = [
-  ...(fs.existsSync(FRONTEND_JSX_PATH) ? [FRONTEND_JSX_PATH] : []),
-  ...collectFrontendJsFiles(FRONTEND_DIR),
-];
+assert.ok(fs.existsSync(APP_JSX_PATH), 'Expected permanent coordinator at frontend/App.jsx');
+assert.ok(fs.existsSync(MAIN_JSX_PATH), 'Expected permanent Vite entry at frontend/main.jsx');
+assert.equal(
+  fs.existsSync(path.join(REPO_ROOT, 'frontend.jsx')),
+  false,
+  'Legacy root frontend.jsx must be removed after Subphase E migration'
+);
+assert.equal(
+  fs.existsSync(path.join(REPO_ROOT, 'main.jsx')),
+  false,
+  'Legacy root main.jsx must be removed after Subphase E migration'
+);
+
+const allFrontendFiles = collectFrontendJsFiles(FRONTEND_DIR);
 
 // 1. Static architecture hygiene: zero hardcoded localhost:5001 URLs & exactly 1 fetch() across all frontend source
 let totalFetchCalls = 0;
@@ -61,10 +72,10 @@ assert.equal(
 );
 
 // 2. Verify all extracted page/view components live in dedicated modules outside MailCo()
-const rootFrontendSrc = fs.readFileSync(FRONTEND_JSX_PATH, 'utf8');
-const mailCoIndex = rootFrontendSrc.indexOf('export default function MailCo()');
-assert.notEqual(mailCoIndex, -1, 'Expected MailCo default export in frontend.jsx');
-const mailCoBody = rootFrontendSrc.slice(mailCoIndex);
+const appCoordinatorSrc = fs.readFileSync(APP_JSX_PATH, 'utf8');
+const mailCoIndex = appCoordinatorSrc.indexOf('export default function MailCo()');
+assert.notEqual(mailCoIndex, -1, 'Expected MailCo default export in frontend/App.jsx');
+const mailCoBody = appCoordinatorSrc.slice(mailCoIndex);
 
 const expectedExtractedModules = [
   ['ProfilePage', path.join(FRONTEND_DIR, 'pages', 'ProfilePage.jsx')],
@@ -94,7 +105,7 @@ for (const [comp, modulePath] of expectedExtractedModules) {
   );
   assert.ok(
     !mailCoBody.includes(`function ${comp}`),
-    `Component ${comp} must never be declared inside MailCo() or duplicated in frontend.jsx`
+    `Component ${comp} must never be declared inside MailCo() or duplicated in frontend/App.jsx`
   );
 }
 console.log('PASS [1. Static Hygiene]: Single centralized fetch() in services/api.js, zero hardcoded URLs, extracted components isolated outside MailCo()');
