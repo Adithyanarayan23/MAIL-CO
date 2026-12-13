@@ -67,16 +67,18 @@ No domain hook ever imports another domain hook or receives `setCurrentPage`. Cr
 ## 4. Lifecycle & Concurrency Behavior
 
 - **StrictMode & Lifecycle Generation Tracking (`useCampaigns`)**:
-  - Every mount/remount increments `lifecycleGenRef.current`, and every cleanup sets `isMountedRef.current = false`, bumps `lifecycleGenRef.current` again, and clears any stale `actionLockRef.current`.
-  - Each mutation captures `opGen = lifecycleGenRef.current` before its first `await`. Post-`await` updates to `campaigns`, `selectedCampaign`, `campaignNotice`, `campaignAction`, `onCampaignCreated`, and `refreshEmails` run only when `isMountedRef.current && lifecycleGenRef.current === opGen`.
-  - **Send Now split-unmount rule**: Once the user accepts the `Send Now` `confirm()` prompt, if the hook unmounts after `POST /api/campaigns` resolves, `useCampaigns` still dispatches `POST /api/campaigns/:id/send` so the confirmed immediate send is not stranded as an unsent draft, while skipping all UI state updates, navigation callbacks, and email reloads.
+  - Every mount/remount increments `lifecycleGenRef.current` and resets stale `campaignsLoading` state; every cleanup sets `isMountedRef.current = false`, increments `lifecycleGenRef.current` again, resets `suppressNextAutoEmailSyncRef.current = false`, and calls `campaignRefreshControllerRef.current.resetLifecycle()` so obsolete in-flight/queued `GET /api/campaigns` work is detached without blocking refreshes in the next lifecycle.
+  - Each mutation captures `opGen = lifecycleGenRef.current` before its first `await`. Post-`await` updates to `campaigns`, `selectedCampaign`, `campaignNotice`, `invalidateCampaignRefresh()`, `onCampaignCreated`, and explicit `refreshEmails` run only when `isMountedRef.current && lifecycleGenRef.current === opGen`.
+  - **Obsolete mutation reconciliation**: If an obsolete mutation completes while the hook is mounted in a newer lifecycle, it skips result application, notices, navigation, and epoch invalidation (preserving any active refresh in the newer lifecycle) and requests one forced silent refresh (`loadCampaigns({ silent: true, force: true })`) so UI state matches the server.
+  - **Send Now split-unmount rule**: Once the user accepts the `Send Now` `confirm()` prompt, if the hook unmounts or replays after `POST /api/campaigns` resolves, `useCampaigns` still dispatches `POST /api/campaigns/:id/send` so the confirmed immediate send is not stranded as an unsent draft, skipping obsolete UI updates, navigation, and direct email reloads.
 - **Synchronous Token-Owned Action Lock (`useCampaigns`)**:
   - One `actionLockRef` (`{ token: Symbol, id, type } | null`) guards `handleCreateCampaign`, `handleSendCampaign`, `handleCancelCampaign` (via `executeCancelCampaignAction`), and `handleDeleteCampaign`.
-  - Checked before validation/`confirm()` and acquired synchronously before the first `await`, blocking same-tick programmatic double-submits and cross-mutation races while keeping `campaignAction` React state synchronized for disabled/loading buttons.
-  - Released in `finally` only if `actionLockRef.current?.token === lockToken`, ensuring an older unmounted or replayed generation can never unlock a newer active mutation.
+  - Checked before validation/`confirm()` (and re-checked after `confirm()`) and acquired synchronously before the first `await`, blocking same-tick programmatic double-submits and cross-mutation races while keeping `campaignAction` React state synchronized for disabled/loading buttons.
+  - Cleanup intentionally does **not** clear an in-flight operation's `actionLockRef`: while its request is in flight across a lifecycle replay, the lock stays held and `campaignAction` stays busy.
+  - Both lock release and `campaignAction` reset in `finally` depend on **token ownership** (`actionLockRef.current?.token === lockToken`) rather than lifecycle generation: if still mounted, the owning operation releases the lock and clears `campaignAction` even if its generation is obsolete, while an older non-owning operation can never overwrite, release, or clear a newer operation's lock.
   - Passive `loadCampaigns` refreshes never inspect or acquire `actionLockRef`.
 - **Single-Flight Polling & Duplicate Email Sync Prevention (`useCampaigns`)**:
-  - `campaignRefreshControllerRef` is created once per hook instance. Mutations call `invalidateCampaignRefresh()` so in-flight passive polls from an earlier epoch cannot overwrite post-mutation state, and `force: true` coalesces follow-up GETs into a single request.
+  - `campaignRefreshControllerRef` is created once per hook instance. Active-generation mutations call `invalidateCampaignRefresh()` so in-flight passive polls from an earlier epoch cannot overwrite post-mutation state, and `force: true` coalesces follow-up GETs into a single request.
   - Passive 5-second `setInterval` runs strictly when `isPollingEnabled && hasLiveScheduledOrSending`, calls `loadCampaigns({ silent: true })`, never triggers `/send`, and cleans up via `clearInterval`.
   - Explicit send flows pass `suppressEmailSync: true` to `loadCampaigns` before calling `await refreshEmails()` so `shouldRefreshEmailsOnCampaignUpdate` does not trigger a duplicate `/api/emails?folder=all` fetch.
 
@@ -99,3 +101,10 @@ node tests/frontend/test_recipients_and_email_utils.mjs
 node tests/frontend/test_pages_rendering.mjs
 node tests/frontend/test_scheduled_campaigns_fe.mjs
 ```
+
+## 6. Deferred Limitations (Recorded for Phase 2 & Repository-Wide Audit)
+
+- **Same-tab `Stop Sending` during synchronous send**: Because `POST /api/campaigns/:id/send` currently executes synchronously over a single HTTP request and holds `actionLockRef` (`type: 'sending'`) until the response returns, `Stop Sending` (`handleCancelCampaign`) is blocked in the initiating tab while that request is in flight. To be addressed when campaign sending moves to Phase 2 background execution.
+- **Frontend lock vs. backend idempotency**: `actionLockRef` prevents same-tab double-submits and overlapping UI mutations; it does not replace server-side idempotency, status transition guards (`409 Conflict`), or scheduler/sender locking across tabs and processes.
+- **Lifecycle & locking parity across sibling domain hooks**: `useResume`, `useEmails`, `useGmail`, and `useCompose` currently rely on `isMountedRef` booleans and UI `disabled` attributes (`useCompose` notes the absence of an in-handler synchronous ref lock); extending generation tracking and synchronous ref locking to sibling hooks is deferred to a dedicated review.
+- **`useCampaigns.js` responsibility density**: `useCampaigns.js` currently combines campaign state, refresh-controller wiring, passive polling, and four mutation flows in a single ~610-line module; evaluating a cleaner internal split for readability is deferred to the repository-wide audit.

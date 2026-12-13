@@ -948,17 +948,22 @@ describe('Fix 1 — Post-unmount & StrictMode lifecycle generation protection', 
     expect(refreshEmails).not.toHaveBeenCalled();
   });
 
-  it('StrictMode mount-unmount-remount replay isolates generation #1 mutations from mutating or unlocking generation #2', async () => {
+  it('lifecycle replay with an active mutation keeps lock held while in flight, resets campaignAction via token ownership when obsolete op finishes, and allows subsequent actions', async () => {
     const gen1Create = createDeferred();
+    const gen1SilentReconcileGet = createDeferred();
     const gen2Send = createDeferred();
     const onCampaignCreated = vi.fn();
     const snapshots = [];
     let mountEffectRuns = 0;
 
     apiRequest
-      .mockReturnValueOnce(gen1Create.promise) // Triggered during StrictMode mount #1
-      .mockReturnValueOnce(gen2Send.promise) // Triggered during StrictMode mount #2
-      .mockResolvedValueOnce([{ id: 700, name: 'Remounted Campaign', status: 'completed', stats: { sent: 1 } }]);
+      .mockReturnValueOnce(gen1Create.promise) // 1. POST /campaigns from StrictMode mount #1
+      .mockReturnValueOnce(gen1SilentReconcileGet.promise) // 2. Forced silent GET /campaigns after obsolete op settles
+      .mockReturnValueOnce(gen2Send.promise) // 3. POST /campaigns/700/send after lock releases
+      .mockResolvedValueOnce([
+        { id: 111, name: 'Obsolete Gen1 Draft', status: 'draft', stats: { sent: 0 } },
+        { id: 700, name: 'Remounted Campaign', status: 'completed', stats: { sent: 1 } },
+      ]);
 
     function StrictHarness() {
       const hook = useCampaigns({ onCampaignCreated });
@@ -967,7 +972,6 @@ describe('Fix 1 — Post-unmount & StrictMode lifecycle generation protection', 
       useEffect(() => {
         mountEffectRuns += 1;
         if (mountEffectRuns === 1) {
-          // Kick off a mutation in lifecycle generation #1 before StrictMode replays unmount + remount
           hook.handleCreateCampaign({
             name: 'Obsolete Gen1 Draft',
             recipients: [{ email: 'old@gen1.io' }],
@@ -985,35 +989,57 @@ describe('Fix 1 — Post-unmount & StrictMode lifecycle generation protection', 
       </React.StrictMode>
     );
 
-    // StrictMode ran mount #1 -> cleanup #1 -> mount #2
     expect(mountEffectRuns).toBe(2);
-    const activeHook = snapshots[snapshots.length - 1];
+    const afterReplay = snapshots[snapshots.length - 1];
 
-    // Start a legitimate mutation in generation #2 (lock must NOT be wedged from generation #1,
-    // and generation #1 finishing later must NOT clear generation #2's active lock or state!)
+    // While gen1Create is still in flight across StrictMode replay, the lock stays held and UI stays busy
+    expect(afterReplay.campaignAction).toEqual({ id: 'new', type: 'creating' });
+
+    // Conflicting mutation during in-flight gen1Create must be blocked synchronously
+    act(() => {
+      afterReplay.handleSendCampaign(700);
+    });
+    expect(window.confirm).not.toHaveBeenCalled();
+    expect(apiRequest).toHaveBeenCalledTimes(1);
+    expect(snapshots[snapshots.length - 1].campaignAction).toEqual({
+      id: 'new',
+      type: 'creating',
+    });
+
+    // Resolve obsolete gen1Create -> must NOT navigate or set notice, MUST fire 1 silent GET, and MUST release lock & clear campaignAction
+    await act(async () => {
+      gen1Create.resolve({ id: 111, name: 'Obsolete Gen1 Draft', status: 'draft' });
+      await Promise.resolve();
+    });
+    expect(onCampaignCreated).not.toHaveBeenCalled();
+    expect(apiRequest).toHaveBeenCalledTimes(2);
+    expect(apiRequest).toHaveBeenNthCalledWith(2, '/campaigns');
+    expect(snapshots[snapshots.length - 1].campaignsLoading).toBe(false);
+
+    await act(async () => {
+      gen1SilentReconcileGet.resolve([
+        { id: 111, name: 'Obsolete Gen1 Draft', status: 'draft', stats: { sent: 0 } },
+        { id: 700, name: 'Remounted Campaign', status: 'draft', stats: { sent: 0 } },
+      ]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const afterGen1Release = snapshots[snapshots.length - 1];
+    expect(afterGen1Release.campaignNotice).toBeNull();
+    expect(afterGen1Release.campaignAction).toEqual({ id: null, type: null });
+    expect(afterGen1Release.campaigns).toHaveLength(2);
+
+    // Now a subsequent legitimate mutation in generation #2 succeeds cleanly
     let activeSendPromise;
     act(() => {
-      activeSendPromise = activeHook.handleSendCampaign(700);
+      activeSendPromise = afterGen1Release.handleSendCampaign(700);
     });
     expect(snapshots[snapshots.length - 1].campaignAction).toEqual({
       id: 700,
       type: 'sending',
     });
 
-    // Now resolve obsolete generation #1's create request while generation #2's send is still running
-    await act(async () => {
-      gen1Create.resolve({ id: 111, name: 'Obsolete Gen1 Draft', status: 'draft' });
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-
-    // Obsolete generation #1 must NOT call onCampaignCreated, set notice, or release generation #2's 'sending' lock
-    const afterGen1Settle = snapshots[snapshots.length - 1];
-    expect(onCampaignCreated).not.toHaveBeenCalled();
-    expect(afterGen1Settle.campaignNotice).toBeNull();
-    expect(afterGen1Settle.campaignAction).toEqual({ id: 700, type: 'sending' });
-
-    // Finish generation #2's send -> updates state and releases lock cleanly
     await act(async () => {
       gen2Send.resolve({ sent: 1, failed: 0, partialFailure: false });
       await activeSendPromise;
@@ -1025,5 +1051,357 @@ describe('Fix 1 — Post-unmount & StrictMode lifecycle generation protection', 
       type: 'success',
       message: 'Campaign sent! 1 emails sent, 0 failed.',
     });
+  });
+
+  it('discards obsolete GET resolving into an idle StrictMode remount without mutating campaigns or triggering Sent email sync', async () => {
+    const obsoleteGen1Get = createDeferred();
+    const refreshEmails = vi.fn();
+    const snapshots = [];
+    let mountRuns = 0;
+
+    apiRequest.mockReturnValueOnce(obsoleteGen1Get.promise);
+
+    function StrictIdleRemountHarness() {
+      const hook = useCampaigns({ refreshEmails });
+      snapshots.push(hook);
+
+      useEffect(() => {
+        mountRuns += 1;
+        if (mountRuns === 1) {
+          hook.loadCampaigns({ silent: true });
+        }
+      }, []);
+
+      return null;
+    }
+
+    render(
+      <React.StrictMode>
+        <StrictIdleRemountHarness />
+      </React.StrictMode>
+    );
+
+    expect(mountRuns).toBe(2);
+    expect(apiRequest).toHaveBeenCalledTimes(1);
+
+    // Obsolete GET from Mount #1 resolves while Mount #2 is mounted and idle
+    await act(async () => {
+      obsoleteGen1Get.resolve([
+        { id: 1, name: 'Obsolete Gen1 Payload', status: 'completed', stats: { sent: 3 } },
+      ]);
+      await Promise.resolve();
+    });
+
+    const afterObsoleteResolve = snapshots[snapshots.length - 1];
+    expect(afterObsoleteResolve.campaigns).toEqual([]);
+    expect(refreshEmails).not.toHaveBeenCalled();
+
+    // Subsequent legitimate refresh in Mount #2 succeeds cleanly
+    apiRequest.mockResolvedValueOnce([
+      { id: 2, name: 'Legitimate Mount2 Payload', status: 'draft', stats: { sent: 0 } },
+    ]);
+    await act(async () => {
+      await afterObsoleteResolve.loadCampaigns({ silent: false });
+    });
+    expect(snapshots[snapshots.length - 1].campaigns).toEqual([
+      { id: 2, name: 'Legitimate Mount2 Payload', status: 'draft', stats: { sent: 0 } },
+    ]);
+  });
+
+  it('invalidates obsolete GET on StrictMode replay, resets campaignsLoading, and runs legitimate refresh after cleanup without blocking', async () => {
+    const obsoleteGen1Get = createDeferred();
+    const validGen2Get = createDeferred();
+    const refreshEmails = vi.fn();
+    const snapshots = [];
+    let mountRuns = 0;
+
+    apiRequest
+      .mockReturnValueOnce(obsoleteGen1Get.promise) // 1. Non-silent GET started in Mount #1
+      .mockReturnValueOnce(validGen2Get.promise); // 2. Non-silent GET started in Mount #2
+
+    function StrictRefreshHarness() {
+      const hook = useCampaigns({ refreshEmails });
+      snapshots.push(hook);
+
+      useEffect(() => {
+        mountRuns += 1;
+        if (mountRuns === 1) {
+          // Non-silent load with suppressEmailSync in Mount #1 that becomes obsolete on StrictMode cleanup
+          hook.loadCampaigns({ silent: false, suppressEmailSync: true });
+        }
+      }, []);
+
+      return null;
+    }
+
+    render(
+      <React.StrictMode>
+        <StrictRefreshHarness />
+      </React.StrictMode>
+    );
+
+    expect(mountRuns).toBe(2);
+    expect(apiRequest).toHaveBeenCalledTimes(1);
+
+    // Loading state from obsolete Mount #1 must be reset after lifecycle invalidation
+    const idleMount2Hook = snapshots[snapshots.length - 1];
+    expect(idleMount2Hook.campaignsLoading).toBe(false);
+
+    // Legitimate refresh in Mount #2 must NOT be blocked by still-pending obsoleteGen1Get
+    let gen2RefreshPromise;
+    act(() => {
+      gen2RefreshPromise = idleMount2Hook.loadCampaigns({ silent: false });
+    });
+    expect(apiRequest).toHaveBeenCalledTimes(2);
+    expect(snapshots[snapshots.length - 1].campaignsLoading).toBe(true);
+
+    // Obsolete GET #1 resolves while GET #2 is in flight -> must NOT apply data or prematurely clear campaignsLoading
+    await act(async () => {
+      obsoleteGen1Get.resolve([
+        { id: 1, name: 'Stale Obsolete Campaign', status: 'completed', stats: { sent: 4 } },
+      ]);
+      await Promise.resolve();
+    });
+    expect(snapshots[snapshots.length - 1].campaigns).toEqual([]);
+    expect(snapshots[snapshots.length - 1].campaignsLoading).toBe(true);
+    expect(refreshEmails).not.toHaveBeenCalled();
+
+    // Legitimate GET #2 resolves -> applies fresh data and clears campaignsLoading
+    await act(async () => {
+      validGen2Get.resolve([
+        { id: 2, name: 'Fresh Mount2 Campaign', status: 'scheduled', stats: { sent: 0 } },
+      ]);
+      await gen2RefreshPromise;
+    });
+    const finalHook = snapshots[snapshots.length - 1];
+    expect(finalHook.campaigns).toEqual([
+      { id: 2, name: 'Fresh Mount2 Campaign', status: 'scheduled', stats: { sent: 0 } },
+    ]);
+    expect(finalHook.campaignsLoading).toBe(false);
+
+    // Verify suppressEmailSync from obsolete Mount #1 did not leak into Mount #2
+    apiRequest.mockResolvedValueOnce([
+      { id: 2, name: 'Fresh Mount2 Campaign', status: 'completed', stats: { sent: 2 } },
+    ]);
+    await act(async () => {
+      await finalHook.loadCampaigns({ silent: true });
+    });
+    expect(refreshEmails).toHaveBeenCalledTimes(1);
+  });
+
+  it('obsolete mutation completing while a newer refresh is active does NOT invalidate the active refresh and queues one silent follow-up refresh', async () => {
+    const obsoleteDelete = createDeferred();
+    const activeNewerGet = createDeferred();
+    const followUpSilentGet = createDeferred();
+    const snapshots = [];
+    let mountRuns = 0;
+
+    apiRequest
+      .mockReturnValueOnce(obsoleteDelete.promise) // 1. Obsolete DELETE from Mount #1
+      .mockReturnValueOnce(activeNewerGet.promise) // 2. Active non-silent GET from Mount #2
+      .mockReturnValueOnce(followUpSilentGet.promise); // 3. Queued forced silent GET
+
+    function StrictRaceHarness() {
+      const hook = useCampaigns();
+      snapshots.push(hook);
+
+      useEffect(() => {
+        mountRuns += 1;
+        if (mountRuns === 1) {
+          hook.handleDeleteCampaign({ id: 50, name: 'Gen1 Deleted' });
+        } else {
+          hook.loadCampaigns({ silent: false });
+        }
+      }, []);
+
+      return null;
+    }
+
+    render(
+      <React.StrictMode>
+        <StrictRaceHarness />
+      </React.StrictMode>
+    );
+
+    expect(mountRuns).toBe(2);
+    expect(apiRequest).toHaveBeenCalledTimes(2);
+    expect(apiRequest).toHaveBeenNthCalledWith(1, '/campaigns/50', { method: 'DELETE' });
+    expect(apiRequest).toHaveBeenNthCalledWith(2, '/campaigns');
+    expect(snapshots[snapshots.length - 1].campaignsLoading).toBe(true);
+
+    // Obsolete DELETE completes while Mount #2's GET #1 is still in flight
+    await act(async () => {
+      obsoleteDelete.resolve({ success: true });
+      await Promise.resolve();
+    });
+    expect(snapshots[snapshots.length - 1].campaignNotice).toBeNull();
+    // Queued behind activeNewerGet (single-flight), so still 2 network calls so far
+    expect(apiRequest).toHaveBeenCalledTimes(2);
+
+    // Active GET #1 resolves -> MUST NOT be invalidated by the obsolete DELETE!
+    await act(async () => {
+      activeNewerGet.resolve([
+        { id: 50, name: 'Gen1 Deleted', status: 'draft', stats: { sent: 0 } },
+        { id: 51, name: 'Remaining Campaign', status: 'draft', stats: { sent: 0 } },
+      ]);
+      await Promise.resolve();
+    });
+    expect(snapshots[snapshots.length - 1].campaigns).toHaveLength(2);
+    // And controller immediately dispatches the 1 queued silent refresh to reconcile server state
+    expect(apiRequest).toHaveBeenCalledTimes(3);
+
+    await act(async () => {
+      followUpSilentGet.resolve([
+        { id: 51, name: 'Remaining Campaign', status: 'draft', stats: { sent: 0 } },
+      ]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const finalHook = snapshots[snapshots.length - 1];
+    expect(finalHook.campaigns).toEqual([
+      { id: 51, name: 'Remaining Campaign', status: 'draft', stats: { sent: 0 } },
+    ]);
+    expect(finalHook.campaignsLoading).toBe(false);
+    expect(finalHook.campaignAction).toEqual({ id: null, type: null });
+    expect(finalHook.campaignNotice).toBeNull();
+  });
+
+  it('obsolete Send Now completing after StrictMode replay still finishes sending, triggers one silent refresh, and resets campaignAction', async () => {
+    const createDef = createDeferred();
+    const sendDef = createDeferred();
+    const reconcileGetDef = createDeferred();
+    const onCampaignCreated = vi.fn();
+    const refreshEmails = vi.fn();
+    const snapshots = [];
+    let mountRuns = 0;
+
+    apiRequest
+      .mockReturnValueOnce(createDef.promise) // 1. POST /campaigns
+      .mockReturnValueOnce(sendDef.promise) // 2. POST /campaigns/808/send
+      .mockReturnValueOnce(reconcileGetDef.promise); // 3. Single silent GET /campaigns
+
+    function StrictSendNowHarness() {
+      const hook = useCampaigns({ onCampaignCreated, refreshEmails });
+      snapshots.push(hook);
+
+      useEffect(() => {
+        mountRuns += 1;
+        if (mountRuns === 1) {
+          hook.handleCreateCampaign({
+            name: 'Replay Send Now',
+            recipients: [{ email: 'ceo@acme.io' }],
+            attachResume: false,
+            sendImmediately: true,
+          });
+        }
+      }, []);
+
+      return null;
+    }
+
+    render(
+      <React.StrictMode>
+        <StrictSendNowHarness />
+      </React.StrictMode>
+    );
+
+    expect(mountRuns).toBe(2);
+    expect(snapshots[snapshots.length - 1].campaignAction).toEqual({
+      id: 'new',
+      type: 'creating',
+    });
+
+    // Resolve POST /campaigns -> transitions lock to 'sending' and dispatches POST /campaigns/808/send
+    await act(async () => {
+      createDef.resolve({ id: 808, name: 'Replay Send Now', status: 'draft' });
+      await Promise.resolve();
+    });
+    expect(onCampaignCreated).not.toHaveBeenCalled();
+    expect(apiRequest).toHaveBeenCalledTimes(2);
+    expect(apiRequest).toHaveBeenNthCalledWith(2, '/campaigns/808/send', { method: 'POST' });
+    expect(snapshots[snapshots.length - 1].campaignAction).toEqual({
+      id: 808,
+      type: 'sending',
+    });
+
+    // Resolve POST /campaigns/808/send -> triggers exactly 1 silent GET /campaigns (no notice, no direct refreshEmails)
+    await act(async () => {
+      sendDef.resolve({ sent: 1, failed: 0, partialFailure: false });
+      await Promise.resolve();
+    });
+    expect(apiRequest).toHaveBeenCalledTimes(3);
+    expect(apiRequest).toHaveBeenNthCalledWith(3, '/campaigns');
+    expect(snapshots[snapshots.length - 1].campaignsLoading).toBe(false);
+
+    await act(async () => {
+      reconcileGetDef.resolve([
+        { id: 808, name: 'Replay Send Now', status: 'completed', stats: { sent: 1 } },
+      ]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const finalHook = snapshots[snapshots.length - 1];
+    expect(finalHook.campaigns).toEqual([
+      { id: 808, name: 'Replay Send Now', status: 'completed', stats: { sent: 1 } },
+    ]);
+    expect(finalHook.campaignAction).toEqual({ id: null, type: null });
+    expect(finalHook.campaignNotice).toBeNull();
+    expect(refreshEmails).not.toHaveBeenCalled();
+  });
+
+  it('old operation resuming after a newer operation acquires the lock cannot release or clear the newer lock', async () => {
+    const newerCreateDef = createDeferred();
+    apiRequest
+      .mockReturnValueOnce(newerCreateDef.promise)
+      .mockResolvedValueOnce([{ id: 901, name: 'Newer Draft', status: 'draft', stats: { sent: 0 } }]);
+
+    const { result } = renderHook(() => useCampaigns());
+
+    let newerCreatePromise;
+    window.confirm.mockImplementationOnce(() => {
+      // Simulate a newer operation acquiring the synchronous lock before the older confirm() returns
+      newerCreatePromise = result.current.handleCreateCampaign({
+        name: 'Newer Draft',
+        recipients: [{ email: 'new@lock.io' }],
+        attachResume: false,
+      });
+      return true;
+    });
+
+    let olderDeletePromise;
+    await act(async () => {
+      olderDeletePromise = result.current.handleDeleteCampaign({
+        id: 44,
+        name: 'Older Delete',
+      });
+      await olderDeletePromise;
+    });
+
+    // Older operation must NOT have executed DELETE and must NOT have released or cleared Newer Draft's lock
+    expect(apiRequest).toHaveBeenCalledTimes(1);
+    expect(apiRequest).toHaveBeenCalledWith('/campaigns', {
+      method: 'POST',
+      body: {
+        name: 'Newer Draft',
+        recipients: [{ email: 'new@lock.io' }],
+        attachResume: false,
+      },
+    });
+    expect(result.current.campaignAction).toEqual({ id: 'new', type: 'creating' });
+
+    // Confirm the lock is genuinely still held by blocking a third conflicting call
+    await act(async () => {
+      await result.current.handleSendCampaign(901);
+    });
+    expect(apiRequest).toHaveBeenCalledTimes(1);
+
+    // Resolving Newer Draft releases its own lock cleanly
+    await act(async () => {
+      newerCreateDef.resolve({ id: 901, name: 'Newer Draft', status: 'draft' });
+      await newerCreatePromise;
+    });
+    expect(result.current.campaignAction).toEqual({ id: null, type: null });
   });
 });

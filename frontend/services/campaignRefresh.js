@@ -31,7 +31,7 @@
  * @param {(loading: boolean) => void} [config.onLoadingChange] - Toggles non-silent loading UI.
  * @param {(error: Error) => void} [config.onError] - Error reporter when mounted.
  * @param {() => boolean} [config.isMounted] - Lifecycle guard preventing post-unmount updates.
- * @returns {{ refresh: (opts?: {silent?: boolean, force?: boolean}) => Promise<void>, invalidate: () => number, isInFlight: () => boolean }}
+ * @returns {{ refresh: (opts?: {silent?: boolean, force?: boolean}) => Promise<void>, invalidate: () => number, resetLifecycle: () => number, isInFlight: () => boolean }}
  */
 export function createCampaignRefreshController({
   fetchCampaigns,
@@ -41,6 +41,7 @@ export function createCampaignRefreshController({
   isMounted = () => true,
 }) {
   let epoch = 0;
+  let runnerId = 0;
   let activeRunnerPromise = null;
   let queuedRequest = null;
 
@@ -49,12 +50,23 @@ export function createCampaignRefreshController({
     return epoch;
   };
 
-  const runLoop = async (initialSilent) => {
+  // Invalidate and detach any in-flight or queued refresh work belonging to an
+  // ending component lifecycle without blocking refreshes in a subsequent mount.
+  const resetLifecycle = () => {
+    epoch += 1;
+    runnerId += 1;
+    activeRunnerPromise = null;
+    queuedRequest = null;
+    return epoch;
+  };
+
+  const runLoop = async (initialSilent, myRunnerId) => {
     let currentSilent = initialSilent;
     let loadingActive = false;
+    const isActiveRunner = () => isMounted() && myRunnerId === runnerId;
 
     try {
-      while (isMounted()) {
+      while (isActiveRunner()) {
         if (!currentSilent && !loadingActive) {
           loadingActive = true;
           onLoadingChange(true);
@@ -63,19 +75,19 @@ export function createCampaignRefreshController({
         const requestEpoch = epoch;
         try {
           const data = await fetchCampaigns();
-          if (!isMounted()) {
+          if (!isActiveRunner()) {
             break;
           }
           if (requestEpoch === epoch && Array.isArray(data)) {
             onApply(data);
           }
         } catch (err) {
-          if (isMounted()) {
+          if (isActiveRunner()) {
             onError(err);
           }
         }
 
-        if (!queuedRequest || !isMounted()) {
+        if (!queuedRequest || !isActiveRunner()) {
           break;
         }
 
@@ -89,10 +101,12 @@ export function createCampaignRefreshController({
         currentSilent = nextReq.silent;
       }
     } finally {
-      activeRunnerPromise = null;
-      queuedRequest = null;
-      if (loadingActive && isMounted()) {
-        onLoadingChange(false);
+      if (myRunnerId === runnerId) {
+        activeRunnerPromise = null;
+        queuedRequest = null;
+        if (loadingActive && isMounted()) {
+          onLoadingChange(false);
+        }
       }
     }
   };
@@ -111,13 +125,16 @@ export function createCampaignRefreshController({
       return activeRunnerPromise;
     }
 
-    activeRunnerPromise = runLoop(Boolean(silent));
+    runnerId += 1;
+    const myRunnerId = runnerId;
+    activeRunnerPromise = runLoop(Boolean(silent), myRunnerId);
     return activeRunnerPromise;
   };
 
   return {
     refresh,
     invalidate,
+    resetLifecycle,
     isInFlight: () => activeRunnerPromise !== null,
   };
 }

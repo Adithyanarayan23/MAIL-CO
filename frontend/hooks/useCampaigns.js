@@ -104,33 +104,38 @@ export function useCampaigns({
   );
 
   /**
-   * Synchronously synchronize `actionLockRef` and `campaignAction` UI state for a specific
-   * operation token. Accepts `{ id: null, type: null }` to release the lock if and only if
-   * `actionLockRef.current` is still owned by `token`.
+   * Synchronously synchronize `actionLockRef` and `campaignAction` UI state based strictly
+   * on `token` ownership (independent of `lifecycleGenRef`).
+   * - While an owning operation's request is in flight across a StrictMode replay, the lock
+   *   stays held and `campaignAction` stays busy.
+   * - When the owning operation finishes, it releases `actionLockRef` and (if mounted) resets
+   *   `campaignAction` even if its lifecycle generation is obsolete.
+   * - A non-owning operation can never overwrite, release, or clear another token's lock.
    */
-  const syncLockedAction = useCallback(
-    (token, gen, nextAction) => {
-      if (!nextAction || !nextAction.type) {
-        if (actionLockRef.current && actionLockRef.current.token === token) {
-          actionLockRef.current = null;
-        }
-        if (isActiveGeneration(gen)) {
+  const syncLockedAction = useCallback((token, nextAction) => {
+    if (!nextAction || !nextAction.type) {
+      if (actionLockRef.current && actionLockRef.current.token === token) {
+        actionLockRef.current = null;
+        if (isMountedRef.current) {
           setCampaignAction({ id: null, type: null });
         }
-        return;
       }
+      return;
+    }
 
-      actionLockRef.current = {
-        token,
-        id: nextAction.id,
-        type: nextAction.type,
-      };
-      if (isActiveGeneration(gen)) {
-        setCampaignAction({ id: nextAction.id, type: nextAction.type });
-      }
-    },
-    [isActiveGeneration]
-  );
+    if (actionLockRef.current && actionLockRef.current.token !== token) {
+      return;
+    }
+
+    actionLockRef.current = {
+      token,
+      id: nextAction.id,
+      type: nextAction.type,
+    };
+    if (isMountedRef.current) {
+      setCampaignAction({ id: nextAction.id, type: nextAction.type });
+    }
+  }, []);
 
   // SECTION 03: Refresh Controller, Lifecycle & Passive Polling
 
@@ -179,14 +184,15 @@ export function useCampaigns({
   useEffect(() => {
     lifecycleGenRef.current += 1;
     isMountedRef.current = true;
+    setCampaignsLoading(false);
     return () => {
       isMountedRef.current = false;
       // Bump generation on cleanup so any async operation started during this mount
       // becomes immediately obsolete even if React StrictMode remounts synchronously.
       lifecycleGenRef.current += 1;
-      // Clear any stale ref lock belonging to the unmounted lifecycle so a remounted
-      // instance never inherits a permanently wedged lock.
-      actionLockRef.current = null;
+      suppressNextAutoEmailSyncRef.current = false;
+      campaignRefreshControllerRef.current?.resetLifecycle();
+      // actionLockRef is intentionally kept until the owning in-flight operation settles.
     };
   }, []);
 
@@ -233,6 +239,14 @@ export function useCampaigns({
 
   // SECTION 04: Campaign Mutation & UI Helpers
 
+  // Reconcile server state once silently if an obsolete mutation completes while a newer
+  // lifecycle is mounted, without invalidating any active refresh in the newer lifecycle.
+  const reconcileObsoleteMutation = useCallback(async () => {
+    if (isMountedRef.current) {
+      await loadCampaigns({ silent: true, force: true });
+    }
+  }, [loadCampaigns]);
+
   // Campaign creation (Draft, Immediate Send Now, or Scheduled)
   const handleCreateCampaign = useCallback(
     async (campaignData) => {
@@ -262,7 +276,7 @@ export function useCampaigns({
 
       const opGen = lifecycleGenRef.current;
       const lockToken = Symbol('create-campaign');
-      syncLockedAction(lockToken, opGen, { id: 'new', type: 'creating' });
+      syncLockedAction(lockToken, { id: 'new', type: 'creating' });
       if (isActiveGeneration(opGen)) {
         setCampaignNotice(null);
       }
@@ -283,9 +297,8 @@ export function useCampaigns({
           body: requestBody,
         });
 
-        invalidateCampaignRefresh();
-
         if (isActiveGeneration(opGen)) {
+          invalidateCampaignRefresh();
           setSelectedCampaign(null);
           if (onCampaignCreatedRef.current) {
             onCampaignCreatedRef.current();
@@ -294,9 +307,7 @@ export function useCampaigns({
 
         if (sendImmediately && created && created.id !== undefined) {
           // Transition lock & loading state to 'sending' while keeping ownership under lockToken.
-          if (actionLockRef.current && actionLockRef.current.token === lockToken) {
-            syncLockedAction(lockToken, opGen, { id: created.id, type: 'sending' });
-          }
+          syncLockedAction(lockToken, { id: created.id, type: 'sending' });
           try {
             // Even if the component unmounted between POST /campaigns and POST /campaigns/:id/send,
             // the user already confirmed Send Now, so we still dispatch the send request and skip
@@ -304,17 +315,17 @@ export function useCampaigns({
             const sendResult = await apiRequest(`/campaigns/${created.id}/send`, {
               method: 'POST',
             });
-            invalidateCampaignRefresh();
             if (isActiveGeneration(opGen)) {
+              invalidateCampaignRefresh();
               setCampaignNotice({
                 type: sendResult.partialFailure ? 'info' : 'success',
                 message: `Campaign "${created.name}" sent: ${sendResult.sent} sent, ${sendResult.failed} failed.`,
               });
             }
           } catch (sendError) {
-            invalidateCampaignRefresh();
             console.error('Error sending newly created campaign:', sendError);
             if (isActiveGeneration(opGen)) {
+              invalidateCampaignRefresh();
               setCampaignNotice({
                 type: 'error',
                 message: sendError.status
@@ -325,9 +336,11 @@ export function useCampaigns({
           } finally {
             if (isActiveGeneration(opGen)) {
               await loadCampaigns({ force: true, suppressEmailSync: true });
-            }
-            if (isActiveGeneration(opGen) && refreshEmailsRef.current) {
-              await refreshEmailsRef.current();
+              if (isActiveGeneration(opGen) && refreshEmailsRef.current) {
+                await refreshEmailsRef.current();
+              }
+            } else {
+              await reconcileObsoleteMutation();
             }
           }
           return;
@@ -353,12 +366,17 @@ export function useCampaigns({
           }
 
           await loadCampaigns({ force: true });
+        } else {
+          await reconcileObsoleteMutation();
         }
       } catch (error) {
         console.error('Error creating campaign:', error);
+        if (!isActiveGeneration(opGen)) {
+          await reconcileObsoleteMutation();
+        }
         throw error;
       } finally {
-        syncLockedAction(lockToken, opGen, { id: null, type: null });
+        syncLockedAction(lockToken, { id: null, type: null });
       }
     },
     [
@@ -366,6 +384,7 @@ export function useCampaigns({
       isActiveGeneration,
       loadCampaigns,
       onCampaignCreatedRef,
+      reconcileObsoleteMutation,
       refreshEmailsRef,
       syncLockedAction,
     ]
@@ -389,7 +408,7 @@ export function useCampaigns({
 
       const opGen = lifecycleGenRef.current;
       const lockToken = Symbol('send-campaign');
-      syncLockedAction(lockToken, opGen, { id: campaignId, type: 'sending' });
+      syncLockedAction(lockToken, { id: campaignId, type: 'sending' });
       if (isActiveGeneration(opGen)) {
         setCampaignNotice(null);
       }
@@ -399,35 +418,40 @@ export function useCampaigns({
           method: 'POST',
         });
 
-        invalidateCampaignRefresh();
         if (isActiveGeneration(opGen)) {
+          invalidateCampaignRefresh();
           setCampaignNotice({
             type: result.partialFailure ? 'info' : 'success',
             message: `Campaign sent! ${result.sent} emails sent, ${result.failed} failed.`,
           });
           await loadCampaigns({ force: true, suppressEmailSync: true });
-        }
-        if (isActiveGeneration(opGen) && refreshEmailsRef.current) {
-          await refreshEmailsRef.current();
+          if (isActiveGeneration(opGen) && refreshEmailsRef.current) {
+            await refreshEmailsRef.current();
+          }
+        } else {
+          await reconcileObsoleteMutation();
         }
       } catch (error) {
-        invalidateCampaignRefresh();
         console.error('Error sending campaign:', error);
         if (isActiveGeneration(opGen)) {
+          invalidateCampaignRefresh();
           const errText = error.status
             ? `Error: ${error.message}`
             : 'Failed to send campaign';
           setCampaignNotice({ type: 'error', message: errText });
           await loadCampaigns({ silent: true, force: true });
+        } else {
+          await reconcileObsoleteMutation();
         }
       } finally {
-        syncLockedAction(lockToken, opGen, { id: null, type: null });
+        syncLockedAction(lockToken, { id: null, type: null });
       }
     },
     [
       invalidateCampaignRefresh,
       isActiveGeneration,
       loadCampaigns,
+      reconcileObsoleteMutation,
       refreshEmailsRef,
       syncLockedAction,
     ]
@@ -452,7 +476,11 @@ export function useCampaigns({
           return accepted;
         },
         requestFn: apiRequest,
-        invalidateRefresh: invalidateCampaignRefresh,
+        invalidateRefresh: () => {
+          if (isActiveGeneration(opGen)) {
+            invalidateCampaignRefresh();
+          }
+        },
         applyCampaignUpdate: (updatedCampaign) => {
           if (!isActiveGeneration(opGen)) {
             return;
@@ -465,7 +493,7 @@ export function useCampaigns({
           );
         },
         setAction: (nextAction) => {
-          syncLockedAction(lockToken, opGen, nextAction);
+          syncLockedAction(lockToken, nextAction);
         },
         setNotice: (nextNotice) => {
           if (isActiveGeneration(opGen)) {
@@ -473,14 +501,20 @@ export function useCampaigns({
           }
         },
         refreshCampaigns: (opts) => {
-          if (!isActiveGeneration(opGen)) {
-            return Promise.resolve();
+          if (isActiveGeneration(opGen)) {
+            return loadCampaigns(opts);
           }
-          return loadCampaigns(opts);
+          return reconcileObsoleteMutation();
         },
       });
     },
-    [invalidateCampaignRefresh, isActiveGeneration, loadCampaigns, syncLockedAction]
+    [
+      invalidateCampaignRefresh,
+      isActiveGeneration,
+      loadCampaigns,
+      reconcileObsoleteMutation,
+      syncLockedAction,
+    ]
   );
 
   const handleDeleteCampaign = useCallback(
@@ -497,7 +531,7 @@ export function useCampaigns({
 
       const opGen = lifecycleGenRef.current;
       const lockToken = Symbol('delete-campaign');
-      syncLockedAction(lockToken, opGen, { id: campaign.id, type: 'deleting' });
+      syncLockedAction(lockToken, { id: campaign.id, type: 'deleting' });
       if (isActiveGeneration(opGen)) {
         setCampaignNotice(null);
       }
@@ -506,8 +540,8 @@ export function useCampaigns({
         await apiRequest(`/campaigns/${campaign.id}`, {
           method: 'DELETE',
         });
-        invalidateCampaignRefresh();
         if (isActiveGeneration(opGen)) {
+          invalidateCampaignRefresh();
           setSelectedCampaign((prev) =>
             prev && prev.id === campaign.id ? null : prev
           );
@@ -516,22 +550,32 @@ export function useCampaigns({
             message: `Campaign "${campaign.name}" deleted.`,
           });
           await loadCampaigns({ silent: true, force: true });
+        } else {
+          await reconcileObsoleteMutation();
         }
       } catch (error) {
-        invalidateCampaignRefresh();
         console.error('Error deleting campaign:', error);
         if (isActiveGeneration(opGen)) {
+          invalidateCampaignRefresh();
           setCampaignNotice({
             type: 'error',
             message: error.message || 'Failed to delete campaign.',
           });
           await loadCampaigns({ silent: true, force: true });
+        } else {
+          await reconcileObsoleteMutation();
         }
       } finally {
-        syncLockedAction(lockToken, opGen, { id: null, type: null });
+        syncLockedAction(lockToken, { id: null, type: null });
       }
     },
-    [invalidateCampaignRefresh, isActiveGeneration, loadCampaigns, syncLockedAction]
+    [
+      invalidateCampaignRefresh,
+      isActiveGeneration,
+      loadCampaigns,
+      reconcileObsoleteMutation,
+      syncLockedAction,
+    ]
   );
 
   const dismissCampaignNotice = useCallback(() => {
