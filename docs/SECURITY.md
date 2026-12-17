@@ -1,0 +1,53 @@
+# MAIL-CO Security Architecture & Phase 1 Readiness (`docs/SECURITY.md`)
+
+> **Scope Notice**: Documents MAIL-CO's **currently implemented** security controls (citing exact files and functions) and provides the **prioritized Phase 1 Security Hardening checklist**. No credentials, tokens, or secrets appear in this document.
+
+---
+
+## 1. Threat Model & Local-First Trust Boundary
+
+MAIL-CO runs locally on a single user's workstation (`127.0.0.1:5001` Flask API + `localhost:3000` Vite SPA). Even though the API is bound to loopback (`app.py:19`), any arbitrary website open in the user's browser can attempt cross-origin requests, DNS-rebinding attacks, or OAuth callback tampering against `localhost` ports. MAIL-CO also parses untrusted CSV/Excel spreadsheets, user-authored Jinja2 templates, and external Gmail message payloads.
+
+```mermaid
+flowchart LR
+    BROWSER["Trusted SPA Origin (localhost:3000)"] -->|"Host + Origin + X-MailCo-Token"| GATE["security.py:_enforce_local_api_security"]
+    EVIL["Untrusted Browser Tab / DNS Rebind"] -.->|"Blocked: 403 Host/Origin/CSRF"| GATE
+    GATE --> ROUTES["Flask Blueprints (/api/*)"]
+    ROUTES --> JINJA["templates_engine.py:SandboxedEnvironment"]
+    ROUTES --> PATHS["resume.py / compose.py / helpers.py Containment"]
+    ROUTES --> OAUTH["gmail_service.py:PKCE One-Time State (600s TTL)"]
+```
+
+---
+
+## 2. Security Readiness Matrix (All 12 Audited Controls)
+
+| Control Area | Current Implementation (`file:function`) | Verified Strengths | Gaps Requiring Phase 1 Hardening | Priority |
+| :--- | :--- | :--- | :--- | :---: |
+| **1. Email Header Injection** | `helpers.py:_sanitize_header_text` (`L105`), `_is_valid_recipient_email` (`L125`); `mailer.py:send_email_smtp` (`L35`); `recipients.py:_normalize_recipient_entry` (`L48-54`); `routes/compose.py:send_single_email` (`L46-51`) | Campaign recipients, campaign `Subject`, and active UI compose (`POST /api/email/send`) strip/reject `\r` and `\n`. | Legacy mounted route `POST /api/compose/send` (`routes/compose.py:send_composed_email`, `L115-134`) does **not** check CR/LF on `to` or `subject`; `From` header (`mailer.py:33`, `compose.py:55, 131`) does not sanitize `sender_name`; `mailer.py:46` interpolates raw `Path(attachment_path).name` into `Content-Disposition`. | **P1-01 (High)** |
+| **2. Atomic Credential Writes & File Permissions** | `routes/gmail.py:gmail_callback` (`L93-94`); `gmail_service.py:get_gmail_service` (`L84-85`) | Tokens never leave the backend or appear in redirect query strings (`gmail.py:97-112`). | Both `gmail_callback` and `get_gmail_service` write `gmail_credentials.json` via plain `open(..., "w")` with **no lock**, **no atomic temp-file swap**, and default OS file permissions instead of owner-only `0o600`. | **P1-02 (High)** |
+| **3. OAuth State & Callback Redirect Target** | `gmail_service.py:_store_oauth_state` (`L37`), `_consume_oauth_state` (`L49`); `routes/gmail.py:gmail_auth` (`L17`), `gmail_callback` (`L56`); `config.py:SCOPES` (`L133`) | Minimal `gmail.modify` scope; PKCE `code_verifier` bound to one-time `state` with `600s` TTL under `_OAUTH_STATE_LOCK`. | `gmail_callback` (`gmail.py:97-109`) reads `os.getenv("FRONTEND_URL", ...)` without validating against `ALLOWED_ORIGINS` before emitting `window.location.href` / `postMessage`; `_OAUTH_PENDING_STATES` has no max-entry cap if `/api/gmail/auth` is spammed within 10 minutes. | **P1-03 (High)** |
+| **4. Error Message & Path Leakage** | `security.py:request_entity_too_large` (`L95`); `gmail_service.py` (`L74, 87, 96`) | `gmail_service.py` logs `type(e).__name__` only; AST test bans `print()` and bare `except:` (`test_phase_a_security.py:184`). | `routes/gmail.py:27` exposes `os.path.abspath('.')`; `500`/`400` handlers in `routes/{gmail,compose,emails,recipients,templates}.py` and `sender.py:lastError` return raw `str(e)` (can leak local paths, library internals, or verbose SMTP banners). | **P1-04 (High)** |
+| **5. Upload Validation & Temp Cleanup** | `backend/__init__.py:create_app` (`L31`, `16 MB` cap); `routes/resume.py:upload_resume` (`L31-56`); `routes/recipients.py:upload_recipients` (`L26-47`); `routes/compose.py:upload_compose_attachment` (`L204-222`) | Resume upload checks `.pdf` extension, `%PDF-` magic header, non-zero bytes, and atomic `.tmp` swap; `.xls` rejected (`400`). | `upload_recipients` (`recipients.py:31-32`) saves directly to `uploads/<secure_filename>` (concurrent same-name overwrite + permanent disk retention of contact spreadsheets); `.xlsx` lacks tighter spreadsheet size/row bounds; `upload_compose_attachment` uses 1-second timestamp prefix without cleanup. | **P1-05 (High)** |
+| **6. Path Traversal in Resume & Attachments** | `resume.py:_resolve_safe_resume_path` (`L10-19`); `routes/compose.py:send_composed_email` (`L137-146`); `helpers.py:_validate_timezone_identifier` (`L25-49`) | Blocks `../` traversal in `DELETE /api/resume/<filename>`, `POST /api/compose/send` attachments, and `ZoneInfo` identifiers. | `send_composed_email` (`compose.py:119, 137-146`) uses `os.path.abspath(...).startswith(...)` instead of symlink-resolving `os.path.realpath()` + `os.path.commonpath()` (`normcase` on Windows) and lacks `isinstance(attachments, list)` / `str` type guards before entering `try/except` (writing malformed drafts on `TypeError`). | **P1-06 (Medium)** |
+| **7. Template Injection & Atomic Save** | `templates_engine.py:_SANDBOXED_JINJA_ENV` (`L15`), `_validate_template_source` (`L61-80`); `routes/templates.py:save_template` (`L29-42`); `campaigns/sender.py` (`L135`) | `SandboxedEnvironment` blocks Python dunder/MRO escapes at both save time and send time. | `save_template()` (`routes/templates.py:38-39`) overwrites `email_template.txt` via non-atomic `open(..., "w")` without a lock or content-length cap (`64 KB`). | **P1-07 (Medium)** |
+| **8. Input Validation Bounds** | `routes/campaigns.py:create_campaign` (`L49-96`); `helpers.py:_parse_aware_utc_timestamp` (`L51-82`) | Strict aware ISO-8601 timestamp, future-time, IANA timezone, and email format validation. | Missing max-length / max-count bounds on `campaign.name` (e.g., `200` chars), `recipients` per campaign (e.g., `2,000`), and compose `subject` / `body` lengths. | **P1-08 (Medium)** |
+| **9. Rate Limiting & Abuse Throttling** | `campaigns/sender.py` (`L322-323`, `4–8s` post-send delay); `routes/emails.py:sync_emails` (`L39`, `maxResults=50`) | Sequential `4–8s` delay on successful campaign sends; bounded 50-message Gmail fetch. | No cooldown/rate limit on `POST /api/email/send`, `POST /api/compose/send`, `POST /api/emails/sync`, or `GET /api/gmail/auth`; `sender.py:325-348` sleeps `0s` on SMTP errors and does not fast-fail on `SMTPAuthenticationError` (`535`). | **P1-09 (Medium)** |
+| **10. CSRF, Session & Response Headers** | `security.py:_enforce_local_api_security` (`L60-81`), `get_session_token` (`L85-91`); `frontend/services/api.js` (`L35-146`) | DNS-rebinding `Host` guard on all `/api/*`; `Origin`/`Referer` + `secrets.compare_digest` `X-MailCo-Token` on all mutating methods; single `403` rotation retry in `api.js`. | Responses omit `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and tight `Content-Security-Policy` on the `gmail_callback` HTML page; read-only `GET /api/{emails,campaigns,resume,template,gmail/auth}` rely on CORS rather than explicit `Origin`/`Referer` checks. | **P1-10 (Medium)** |
+| **11. CORS Policy** | `backend/__init__.py:create_app` (`L32-36`); `security.py:ALLOWED_ORIGINS` (`L13-20`) | Scoped strictly to `r"/api/*"` and explicit localhost dev ports (`3000`, `3001`, `5173`); no wildcards; `X-MailCo-Token` explicitly allowed. | Keep aligned if `FRONTEND_URL` custom local port is configured via `.env`. | **Verified (Low)** |
+| **12. Secrets in Logs, Source & Git** | `.gitignore` (`L15-30`); `.env.example`; `config.py:_get_smtp_credentials` (`L26-70`); `gmail_service.py` (`L74, 87, 96`) | `.env`, `client_secret.json`, `gmail_credentials.json`, and runtime JSON/folders are gitignored; zero secrets in repo or logs. | Add a log-redaction helper in Phase 1 before logging server-side SMTP/OAuth exceptions so credentials or bearer tokens can never reach error logs. | **P1-11 (Low)** |
+
+---
+
+## 3. Priority-Ordered Phase 1 Fix List
+
+1. **`P1-01`**: Enforce shared SMTP header validation (`_is_valid_recipient_email`, `_sanitize_header_text` on `Subject`, `From` display name, and MIME attachment filenames) across `POST /api/compose/send`, `POST /api/email/send`, and `backend/mailer.py`.
+2. **`P1-02`**: Replace direct `open(config.CREDENTIALS_FILE, "w")` in `routes/gmail.py` and `gmail_service.py` with a lock-guarded atomic writer (`CREDENTIALS_LOCK` + sibling temp file + `os.fsync` + `os.replace`) enforcing owner-only `0o600` permissions.
+3. **`P1-03`**: Validate `FRONTEND_URL` in `gmail_callback()` against `ALLOWED_ORIGINS` (falling back safely to `http://localhost:3000`) and cap `_OAUTH_PENDING_STATES` to `32` active entries (evicting oldest on overflow).
+4. **`P1-04`**: Sanitize client-facing `400`/`500` error payloads across all route blueprints (removing `os.path.abspath('.')` and raw `str(e)` stack/path details while logging redacted diagnostics server-side).
+5. **`P1-05`**: Parse recipient CSV/XLSX uploads via unique temporary files removed in `finally` (never accumulating contact lists in `uploads/`), cap recipient file size (`5 MB`) and row count (`5,000`), and use unique UUID temp names for compose attachments.
+6. **`P1-06`**: Harden `send_composed_email` attachment checks with `isinstance` type validation + `os.path.realpath()` + `os.path.commonpath()` (`normcase`-normalized).
+7. **`P1-07` & `P1-08`**: Atomically write `email_template.txt` under a template lock and enforce explicit length/count bounds (`template <= 64 KB`, `campaign.name <= 200`, `recipients <= 2,000`, `subject <= 500`, `body <= 100 KB`).
+8. **`P1-09` & `P1-10`**: Add lightweight in-process sliding-window rate limits on `/api/email/send`, `/api/compose/send`, `/api/emails/sync`, and `/api/gmail/auth`; add `nosniff`, `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer` headers on all `/api/*` responses; and apply the frontend High-priority mount/lock guards (`CampaignCreationPage.handleFileUpload`, `TemplatePage`, `AnalyticsPage`, sibling hooks) from [docs/FRONTEND_ARCHITECTURE.md §11](./FRONTEND_ARCHITECTURE.md#read-only-frontend-readability--maintainability-audit).
+
+Step-by-step execution and per-step test requirements for these fixes are defined in [docs/ROADMAP.md §Phase 1](./ROADMAP.md#phase-1--security--lifecycle-hardening).

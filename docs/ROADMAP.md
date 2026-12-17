@@ -1,0 +1,121 @@
+# MAIL-CO Engineering Roadmap (`docs/ROADMAP.md`)
+
+> **Current Milestone**: **Phase 0 Complete** (Frontend modularization Subphases A–F, backend/frontend architecture & API/storage/security documentation, repository-wide audit, and approved Phase 2 background sending specification).
+
+---
+
+## Roadmap Overview (Phases 0–8)
+
+```mermaid
+flowchart LR
+    P0["Phase 0: Architecture & Docs (DONE)"] --> P1["Phase 1: Security Hardening"]
+    P1 --> P2["Phase 2: SQLite WAL & Background Sending"]
+    P2 --> P3["Phase 3: Gmail Integration & Real Analytics"]
+    P3 --> P4["Phase 4: Recipient & Template Intelligence"]
+    P4 --> P5["Phase 5: Company Outreach Tracker"]
+    P5 --> P6["Phase 6: Deliverability Intelligence"]
+    P6 --> P7["Phase 7: AI Recruiter Discovery Agents"]
+    P7 --> P8["Phase 8: RAG & Multi-Agent Orchestration"]
+```
+
+| Phase | Scope Summary | Primary Artifacts / Prerequisites |
+| :--- | :--- | :--- |
+| **Phase 0 — Architecture & Documentation** *(Completed)* | Modularized React frontend (`frontend/`), hardened `useCampaigns` `StrictMode` & locking, pinned 24 backend + 35 frontend test groups, audited all source files, and authored full architecture/API/storage/security/background-send docs. | [FRONTEND_ARCHITECTURE.md](./FRONTEND_ARCHITECTURE.md), [BACKEND_ARCHITECTURE.md](./BACKEND_ARCHITECTURE.md), [API_REFERENCE.md](./API_REFERENCE.md), [STORAGE.md](./STORAGE.md), [SECURITY.md](./SECURITY.md), [BACKGROUND_SENDING_DESIGN.md](./BACKGROUND_SENDING_DESIGN.md) |
+| **Phase 1 — Security** | Resolve all High/Medium security & lifecycle findings (`P1-01`..`P1-11`): SMTP header injection parity, locked atomic `0o600` OAuth credential writes, `FRONTEND_URL` allowlist & OAuth state cap, sanitized error messages, ephemeral CSV/XLSX upload handling, `realpath` containment, input bounds, rate limits, security headers, and frontend mount/lock guards. | Detailed plan below & [docs/SECURITY.md](./SECURITY.md) |
+| **Phase 2 — SQLite & Reliable Background Sending** | Migrate `campaigns.json` & `emails.json` to SQLite (`sqlite3` WAL) with verified backup/import/rollback, implement the single shared `mailco-delivery-worker`, `queued`/`in_flight`/`uncertain` state machines, `Retry Unsent`, manual `uncertain` resolution, and same-tab `Stop Sending`. | Detailed plan below & [docs/BACKGROUND_SENDING_DESIGN.md](./BACKGROUND_SENDING_DESIGN.md) |
+| **Phase 3 — Gmail Integration & Real Analytics** | Persist outbound RFC 5322 `Message-ID` / Gmail `threadId` mapping, match inbound replies accurately by thread/recipient rather than template subject prefix alone, implement cursor-based incremental Gmail sync (`historyId` / pagination beyond 50 messages), and compute real `stats.replied` / `replyRate` analytics. | Requires Phase 2 SQLite relational tables (`campaigns`, `campaign_recipients`, `emails`). |
+| **Phase 4 — Recipient & Template Intelligence** | User profile configuration (replacing hardcoded sender/skills/interests defaults), live per-recipient template preview & missing-variable warnings, custom CSV column mapping UI, duplicate-across-campaigns detection, and reusable multi-template library. | Builds on Phase 2 SQLite + `templates_engine.py`. |
+| **Phase 5 — Company Outreach Tracker** | Relational company & contact CRM pipeline (`Not Contacted`, `Queued`, `Contacted`, `Follow-Up Due`, `Replied`, `Interviewing`, `Closed`), per-company outreach history, follow-up reminders, and notes linked to campaigns and Gmail threads. | Builds on Phase 2–3 SQLite schema & thread tracking. |
+| **Phase 6 — Deliverability Intelligence** | Domain DNS preflight diagnostics (`SPF`, `DKIM`, `DMARC`, `MX` syntax/lookup checks), bounce message detection from Gmail inbox sync, daily/hourly Gmail quota guardrails, adaptive batch breaks (`BATCH_SIZE`/`BATCH_BREAK_SECONDS`), and spam-trigger copy linting. | Builds on Phase 2 delivery worker & Phase 3 Gmail sync. |
+| **Phase 7 — AI Recruiter Discovery Agents** | Opt-in, user-approved agent workflows for discovering relevant engineering/recruiting contacts and public role metadata, strict citation/provenance tracking, email format verification, and human-in-the-loop import staging (never auto-sending without user confirmation). | Builds on Phase 4–5 contact & company tables. |
+| **Phase 8 — RAG & Multi-Agent Orchestration** | Local PDF resume & portfolio parsing/chunking + SQLite vector/FTS5 retrieval so drafting agents tailor outreach paragraphs to target company/role context, coordinated by durable multi-agent review (grounding check, tone/deliverability check, human approval queue). | Builds on Phase 2 SQLite + Phase 4–7 intelligence layers. |
+
+---
+
+## Phase 1 — Security & Lifecycle Hardening
+
+> **Reference**: [docs/SECURITY.md §3](./SECURITY.md#3-priority-ordered-phase-1-fix-list) and [docs/FRONTEND_ARCHITECTURE.md §11](./FRONTEND_ARCHITECTURE.md#read-only-frontend-readability--maintainability-audit).
+
+### Step 1.1 — Outbound Header & Attachment Sanitization (`P1-01`, `P1-06`)
+- **Implementation**:
+  - Apply `_is_valid_recipient_email(to)` and `_sanitize_header_text()` to `Subject`, `From` display name, and MIME `Content-Disposition` filenames across `backend/mailer.py`, `POST /api/email/send`, and `POST /api/compose/send` (`backend/routes/compose.py`).
+  - Validate `isinstance(attachments, list)` (with `str` elements) in `send_composed_email` before `try/except`, and replace `abspath(...).startswith(...)` with `os.path.realpath()` + `os.path.commonpath()` (`os.path.normcase` on Windows).
+- **Tests (`tests/test_phase1_security.py`)**:
+  - `POST /api/compose/send` rejects `\r\nBcc:` in `to` (`400`) and strips `\r\nBcc:` from `subject` and `SENDER_NAME`.
+  - Non-list `attachments` (e.g., `123` or `{"a": 1}`) returns `400` without creating a bogus draft record; symlink/traversal paths outside `uploads/` and `resumes/` return `400`.
+
+### Step 1.2 — Atomic Credential/Template Writes, OAuth Hardening & File Permissions (`P1-02`, `P1-03`, `P1-07`)
+- **Implementation**:
+  - Add `CREDENTIALS_LOCK` and atomic sibling temp-file + `os.fsync` + `os.replace` helper setting `0o600` file mode for `gmail_credentials.json` in `backend/gmail_service.py` and `backend/routes/gmail.py` (and atomic temp-file writes for `email_template.txt` in `backend/routes/templates.py`).
+  - Validate `FRONTEND_URL` in `gmail_callback()` against `ALLOWED_ORIGINS` and cap `_OAUTH_PENDING_STATES` at `32` entries.
+- **Tests (`tests/test_phase1_security.py`)**:
+  - Concurrent simulated `get_gmail_service()` refreshes serialize cleanly without partial JSON writes and apply owner-only mode bits where supported.
+  - Untrusted `FRONTEND_URL=https://evil.example` falls back to trusted `http://localhost:3000` in `gmail_callback()`.
+  - Creating `> 32` OAuth states evicts oldest entries cleanly without unbounded memory growth.
+
+### Step 1.3 — Ephemeral Upload Parsing, Input Bounds, Rate Limits & Error Redaction (`P1-04`, `P1-05`, `P1-08`, `P1-09`, `P1-10`, `P1-11`)
+- **Implementation**:
+  - Parse CSV/XLSX uploads in `backend/routes/recipients.py` from a unique temp file deleted in `finally` (leaving zero spreadsheets in `uploads/`), enforcing `<= 5 MB` and `<= 5,000` rows.
+  - Enforce payload bounds (`template <= 64 KB`, `campaign.name <= 200` chars, `recipients <= 2,000`, compose `subject <= 500` chars, `body <= 100 KB`).
+  - Add sliding-window local rate limits on `/api/email/send`, `/api/compose/send`, `/api/emails/sync`, and `/api/gmail/auth`.
+  - Replace raw `str(e)` and `os.path.abspath('.')` in HTTP `400`/`500` responses with safe messages + server-side redacted logging, and attach `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` (plus callback `Content-Security-Policy`) headers.
+- **Tests (`tests/test_phase1_security.py`)**:
+  - After `POST /api/recipients/upload` (success or error), `uploads/` contains zero leftover `.csv`/`.xlsx` files; oversized row counts/templates/campaign names return `400`/`413`.
+  - Simulated internal `OSError("/secret/local/path")` in route handlers logs server-side without leaking `/secret/local/path` or `APP_PASSWORD` in JSON responses.
+  - Security headers appear on `/api/*` responses, and burst calls beyond the rate limit return `429 Too Many Requests`.
+
+### Step 1.4 — Frontend High-Priority Lifecycle & Lock Parity
+- **Implementation**:
+  - Add post-unmount guards to `CampaignCreationPage.handleFileUpload`, `TemplatePage`, and `AnalyticsPage` (`campaign.stats || {}` fallback + `{{ name }}` legend item), and add `lifecycleGenRef` + synchronous `useRef` mutation locks to `useCompose`, `useResume`, `useGmail`, and `useEmails`.
+- **Tests (`tests/frontend/hooks_checkpoint1.test.jsx` & `app_integration.test.jsx`)**:
+  - Unmounting `CampaignCreationPage` mid-CSV upload or `TemplatePage` mid-save suppresses stale state updates/alerts; same-tick double calls to `handleSendEmail`, `handleResumeUpload`, and `syncEmails` issue at most one HTTP request.
+
+---
+
+## Phase 2 — SQLite Migration & Reliable Background Sending
+
+> **Approved Design Reference**: [docs/BACKGROUND_SENDING_DESIGN.md](./BACKGROUND_SENDING_DESIGN.md).
+
+### Step 2.1 — SQLite WAL Schema & Repository Layer (`backend/db.py`)
+- **Implementation**:
+  - Create stdlib `sqlite3` connection manager (`config.DATABASE_FILE = "mailco.db"`) configuring `PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;`.
+  - Define normalized tables (`schema_migrations`, `campaigns`, `campaign_recipients`, `emails`) supporting all existing campaign/email fields plus `queued` campaign status (`queued_at`, `queue_source`, `recovery_reason`) and `in_flight` / `uncertain` recipient states (`claimed_at`, `attempt_count`, `resolved_at`, `resolution`).
+  - Redirect `DATABASE_FILE` into `tmp_path` in `tests/conftest.py`.
+- **Tests (`tests/test_sqlite_storage.py`)**:
+  - WAL mode, foreign keys, and `BEGIN IMMEDIATE` atomic multi-table commits/rollbacks verified across concurrent threads.
+
+### Step 2.2 — Safe JSON-to-SQLite Migration (Backup, Verified Import, Scheduled Preservation & Rollback)
+- **Implementation**:
+  1. **Mandatory Pre-Migration Backup First**: Before creating or importing into `mailco.db`, if `campaigns.json` or `emails.json` exists and migration marker `json_v1_imported` is absent, copy existing JSON files verbatim into timestamped read-only backups (`backups/pre_sqlite_<UTC_YYYYMMDDTHHMMSSZ>/campaigns.json` and `emails.json`, gitignored) and verify SHA-256 checksums match the originals. **Never delete or truncate the original `.json` files.**
+  2. **One-Time Transactional Import & Post-Import Verification**: Inside a single `BEGIN IMMEDIATE` SQLite transaction, import all campaigns, structured recipients, delivery logs (`campaign["emails"]`), and mailbox records (`inbox`, `sent`, `drafts`). Before `COMMIT`, run automated parity assertions verifying:
+     - Total campaign count and exact campaign IDs match `campaigns.json`.
+     - **Future `scheduled` campaigns are preserved verbatim** (`status = 'scheduled'`, `scheduledAt` UTC ISO, `scheduledTimezone`, `attachResume`, and all recipient metadata).
+     - Any campaign stranded in `'sending'` inside the legacy JSON file is safely imported via recovery rules (`status = 'failed'`, preserving `'sent'` recipient logs).
+     - Per-campaign `stats.total`, `stats.sent`, `stats.failed` and total `inbox`/`sent`/`drafts` email counts match.
+     - Record `json_v1_imported` in `schema_migrations` so subsequent startups are a fast no-op. If any verification check fails, `ROLLBACK` completely and abort startup with a clear diagnostic error leaving JSON files untouched.
+  3. **Explicit Rollback Path**: Keep original `campaigns.json` / `emails.json` + `backups/pre_sqlite_<timestamp>/` intact on disk, and provide a CLI utility (`python -m backend.migrate --export-json` / `MAILCO_STORAGE_BACKEND=json` emergency fallback during the Phase 2 rollout window) so rolling back to pre-Phase-2 code or re-running import from backup requires zero manual data reconstruction.
+- **Tests (`tests/test_json_to_sqlite_migration.py`)**:
+  - Populated `campaigns.json` (containing `draft`, future `scheduled` with `Asia/Kolkata`, `completed` partial-failure, `cancelled`, and stranded `sending` campaigns) + `emails.json` (`inbox`, `sent`, `drafts`) creates verified SHA-256 backups, imports 100% of records, preserves future `scheduled` campaigns so `run_scheduler_tick_once()` still fires them on time, is idempotent on second boot, and rolls back cleanly leaving `mailco.db` uncommitted on simulated corrupt input.
+
+### Step 2.3 — Recipient Pre-Claim (`in_flight`), `uncertain` Classification & Manual Resolution
+- **Implementation**:
+  - Commit `status = 'in_flight'` per recipient before `send_email_smtp()`, commit `sent` (+ `emails` `sent` row in the **same** SQLite transaction) on `250 OK`, commit `failed` on definite pre-accept errors (aborting early on `SMTPAuthenticationError`), and commit `uncertain` on mid-`sendmail` disconnects or startup recovery of `in_flight` rows.
+  - Add `POST /api/campaigns/<int:campaign_id>/recipients/resolve` (`mark_sent` | `allow_resend`) and update `tests/test_route_map.py`.
+- **Tests (`tests/test_uncertain_delivery.py`)**:
+  - Crash/abort while recipient is `in_flight` recovers recipient to `uncertain` and campaign to `failed`.
+  - `Retry Unsent` skips **both** `sent` and `uncertain` recipients (at-most-once automatic sending).
+  - `mark_sent` transitions `uncertain -> sent` without SMTP calls; `allow_resend` transitions `uncertain -> failed` so a subsequent `Retry Unsent` sends only that recipient.
+
+### Step 2.4 — Single Delivery Worker, `HTTP 202` `/send`, `Retry Unsent` & Interruptible Cancel
+- **Implementation**:
+  - Implement singleton `mailco-delivery-worker` (`_WORKER_WAKE_EVENT`, `_ACTIVE_CANCEL_EVENT`, `_WORKER_STOP_EVENT`), decouple `run_scheduler_tick_once()` (`scheduled -> queued` + wake), run `recover_interrupted_campaigns()` unconditionally on startup (marking interrupted `queued` campaigns `failed` with `recovery_reason = 'interrupted_queued'` so user confirmation is required), and return `HTTP 202 Accepted` from `POST /api/campaigns/<id>/send` (`503` rollback if worker unavailable).
+- **Tests (`tests/test_background_worker.py`)**:
+  - Manual + scheduled campaigns share the single worker FIFO with zero parallel SMTP calls and zero head-of-line misfires.
+  - Interrupted `queued` campaign does **not** auto-send on restart until `POST /campaigns/<id>/send` (`Retry Unsent`) is called.
+  - `POST /cancel` on `queued` cancels immediately (`0` sent); `POST /cancel` during throttle sleep wakes in `<200 ms`.
+
+### Step 2.5 — Frontend Background Progress, `Retry Unsent`, `Uncertain` UI & Same-Tab `Stop Sending`
+- **Implementation**:
+  - Update `useCampaigns.js`, `campaignStatus.js`, `CampaignCard.jsx`, and `CampaignDetailPage.jsx` for `HTTP 202`, `Queued` / `Sending...` / `Uncertain (Review)` badges, per-recipient `Mark as Sent` & warning-gated `Allow Resend` buttons, `Retry Unsent` confirmation on `failed`/`cancelled` campaigns, and Campaigns-page-only 5s polling.
+- **Tests (`hooks_checkpoint2.test.jsx`, `app_integration.test.jsx`, `test_scheduled_campaigns_fe.mjs`)**:
+  - Mounted same-tab test: `Send Now` -> `202` -> lock released -> user clicks `Stop Sending` in the same tab -> cooperative stop & Sent-folder sync verified; `Uncertain (Review)` resolution actions & `Retry Unsent` verified; polling verified inactive outside `currentPage === 'campaigns'`.

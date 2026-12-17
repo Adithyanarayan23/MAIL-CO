@@ -116,7 +116,13 @@ MAIL-CO/
 │       ├── resume.py          # /api/resume/*
 │       └── templates.py       # /api/template
 ├── docs/
-│   └── FRONTEND_ARCHITECTURE.md # Comprehensive frontend & API contract reference
+│   ├── FRONTEND_ARCHITECTURE.md   # Frontend architecture, hooks & UI audit
+│   ├── BACKEND_ARCHITECTURE.md    # Flask factory, pipelines & backend audit
+│   ├── API_REFERENCE.md           # All /api/* endpoints, payloads & status codes
+│   ├── STORAGE.md                 # Atomic JSON locking & Phase 2 SQLite plan
+│   ├── SECURITY.md                # Host/Origin/CSRF, OAuth PKCE & Phase 1 matrix
+│   ├── BACKGROUND_SENDING_DESIGN.md # Approved SQLite + single-worker send design
+│   └── ROADMAP.md                 # Phases 0–8 roadmap & Phase 1–2 execution plans
 ├── frontend/                  # Modularized React frontend (Vite) — see frontend/README.md
 │   ├── main.jsx               # Vite DOM bootstrap entry point
 │   ├── App.jsx                # Top-level MailCo coordinator
@@ -137,6 +143,11 @@ MAIL-CO/
 
 ## 📚 Architecture & Testing Documentation
 
-- **Frontend Architecture & Maintainer Guide**: [docs/FRONTEND_ARCHITECTURE.md](docs/FRONTEND_ARCHITECTURE.md)
-- **Frontend Directory & Build Commands**: [frontend/README.md](frontend/README.md)
-- **Frontend Test Suites & Mocking Guide**: [tests/frontend/README.md](tests/frontend/README.md)
+- **Frontend Architecture & Audit**: [docs/FRONTEND_ARCHITECTURE.md](docs/FRONTEND_ARCHITECTURE.md) · [frontend/README.md](frontend/README.md)
+- **Backend Architecture & Audit**: [docs/BACKEND_ARCHITECTURE.md](docs/BACKEND_ARCHITECTURE.md) · [backend/README.md](backend/README.md)
+- **REST API Reference**: [docs/API_REFERENCE.md](docs/API_REFERENCE.md)
+- **Storage & Locking**: [docs/STORAGE.md](docs/STORAGE.md)
+- **Security Controls & Phase 1 Readiness**: [docs/SECURITY.md](docs/SECURITY.md)
+- **Approved Background Sending Design (Phase 2)**: [docs/BACKGROUND_SENDING_DESIGN.md](docs/BACKGROUND_SENDING_DESIGN.md)
+- **Engineering Roadmap (Phases 0–8)**: [docs/ROADMAP.md](docs/ROADMAP.md)
+- **Test Suites (Backend & Frontend)**: [tests/README.md](tests/README.md) · [tests/frontend/README.md](tests/frontend/README.md)
