@@ -1,5 +1,6 @@
 """Recipient file upload route (.csv / .xlsx)."""
 
+import logging
 import os
 
 import pandas as pd
@@ -7,8 +8,10 @@ from flask import Blueprint, jsonify, request
 from werkzeug.utils import secure_filename
 
 from backend import config
+from backend.email_security import EmailValidationError
 from backend.recipients import _normalize_recipients_list
 
+logger = logging.getLogger(__name__)
 bp = Blueprint("recipients", __name__)
 
 
@@ -43,13 +46,17 @@ def upload_recipients():
                 df = pd.read_excel(filepath, engine="openpyxl")
             else:
                 return jsonify({"error": "Unsupported file type. Use CSV or Excel files."}), 400
-        except Exception as e:
-            return jsonify({"error": f"Error reading file: {str(e)}"}), 400
+        except Exception as exc:
+            logger.warning("Error parsing uploaded recipient spreadsheet (%s)", type(exc).__name__)
+            return jsonify({"error": "Unable to parse spreadsheet file. Verify CSV/Excel format."}), 400
 
         # Extract and normalize structured recipients using header alias mapping
         raw_rows = df.to_dict(orient="records")
         recipients = _normalize_recipients_list(raw_rows)
 
         return jsonify({"success": True, "recipients": recipients, "count": len(recipients)})
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    except EmailValidationError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:
+        logger.error("Unexpected recipient upload failure (%s)", type(exc).__name__)
+        return jsonify({"error": "Failed to process uploaded recipient file"}), 500

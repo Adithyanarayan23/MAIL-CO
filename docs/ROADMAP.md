@@ -36,13 +36,12 @@ flowchart LR
 
 > **Reference**: [docs/SECURITY.md §3](./SECURITY.md#3-priority-ordered-phase-1-fix-list) and [docs/FRONTEND_ARCHITECTURE.md §11](./FRONTEND_ARCHITECTURE.md#read-only-frontend-readability--maintainability-audit).
 
-### Step 1.1 — Outbound Header & Attachment Sanitization (`P1-01`, `P1-06`)
-- **Implementation**:
-  - Apply `_is_valid_recipient_email(to)` and `_sanitize_header_text()` to `Subject`, `From` display name, and MIME `Content-Disposition` filenames across `backend/mailer.py`, `POST /api/email/send`, and `POST /api/compose/send` (`backend/routes/compose.py`).
-  - Validate `isinstance(attachments, list)` (with `str` elements) in `send_composed_email` before `try/except`, and replace `abspath(...).startswith(...)` with `os.path.realpath()` + `os.path.commonpath()` (`os.path.normcase` on Windows).
-- **Tests (`tests/test_phase1_security.py`)**:
-  - `POST /api/compose/send` rejects `\r\nBcc:` in `to` (`400`) and strips `\r\nBcc:` from `subject` and `SENDER_NAME`.
-  - Non-list `attachments` (e.g., `123` or `{"a": 1}`) returns `400` without creating a bogus draft record; symlink/traversal paths outside `uploads/` and `resumes/` return `400`.
+### Step 1.1 — Outbound Header & Attachment Sanitization (`P1-01`, `P1-06`) — **COMPLETED**
+- **Implemented**:
+  - Centralized header/address/template/attachment validator and `EmailMessage(policy=email.policy.SMTP)` builder in [backend/email_security.py](../backend/email_security.py), wired across [backend/mailer.py](../backend/mailer.py), `POST /api/email/send`, `POST /api/compose/send`, `POST /api/compose/upload`, `POST /api/campaigns`, `POST /api/campaigns/<id>/send`, and scheduled sends (`execute_campaign_send`).
+  - Enforced `email.utils.formataddr` `From` construction (preserving Unicode names & commas), strict CR/LF/NUL/control-char rejection without silent stripping, single-AST boundary-sentinel Jinja2 Subject/body rendering (preserving `{% set %}`/`{% macro %}` scoping while blocking `\n\n` breakouts), RFC 2231 Unicode attachment filenames, `O_EXCL` collision-safe Unicode uploads (`compose_<12hex>__<name>`), `realpath` + `commonpath` + `fstat`/`samestat` TOCTOU-hardened containment, Windows device-name/`\\.\` guards, allowlisted extensions (`10 MB` per file / `15 MB` total / `5` files max, shared with `POST /api/resume/upload`), per-recipient campaign failure + continuation, and sanitized `500` delivery errors.
+- **Verified Tests ([tests/test_phase1_step1_1_email_security.py](../tests/test_phase1_step1_1_email_security.py) & [tests/test_phase_a_security.py](../tests/test_phase_a_security.py))**:
+  - Covered CR/LF/NUL/multi-address injection across all 4 sending paths, `{% set %}` Jinja compatibility, Unicode names/subjects/bodies/RFC 2231 attachments, missing/oversized/disallowed/out-of-folder/symlink-escaped/TOCTOU-swapped/Windows-device attachments, rejected campaign recipient stats & retry idempotency, and SMTP error redaction.
 
 ### Step 1.2 — Atomic Credential/Template Writes, OAuth Hardening & File Permissions (`P1-02`, `P1-03`, `P1-07`)
 - **Implementation**:

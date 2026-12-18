@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 from unittest import mock
 
+import pytest
 from conftest import TRUSTED_ORIGIN, owner, sym
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -103,32 +104,32 @@ def test_sandbox_keeps_default_undefined():
     assert tpl.render() == "Hi !X"
 
 
-# --- Header sanitization ----------------------------------------------------------------
+# --- Header validation (tightened in Phase 1 Step 1.1: reject CR/LF, never rewrite) ----
 
 
-def test_sanitize_header_text_replaces_crlf_with_space():
-    assert sym("_sanitize_header_text")("a\r\nBcc: x\ny  z") == "a Bcc: x y z"
+def test_sanitize_header_text_rejects_crlf():
+    with pytest.raises(ValueError, match="disallowed"):
+        sym("_sanitize_header_text")("a\r\nBcc: x\ny  z")
+    assert sym("_sanitize_header_text")("  Narayan, Adithya Müller  ") == "Narayan, Adithya Müller"
 
 
-def test_recipient_fields_sanitized():
-    rec = sym("_normalize_recipient_entry")(
-        {"email": "a@b.co", "name": "Al\r\nBcc: e@x.co", "company": "Co\nInc"}
-    )
-    assert rec["name"] == "Al Bcc: e@x.co"
-    assert rec["company"] == "Co Inc"
+def test_recipient_fields_reject_crlf():
+    with pytest.raises(ValueError, match="disallowed"):
+        sym("_normalize_recipient_entry")(
+            {"email": "a@b.co", "name": "Al\r\nBcc: e@x.co", "company": "Co\nInc"}
+        )
 
 
-def test_send_email_smtp_sanitizes_subject(monkeypatch):
+def test_send_email_smtp_rejects_injected_subject(monkeypatch):
     monkeypatch.setattr(
         owner("_get_smtp_credentials"),
         "_get_smtp_credentials",
         lambda *a, **k: ("me@x.co", "pw", "Me"),
     )
     with mock.patch("smtplib.SMTP_SSL") as smtp:
-        sym("send_email_smtp")("to@x.co", "Hi\r\nBcc: e@x.co", "body")
-        raw = smtp.return_value.__enter__.return_value.sendmail.call_args[0][2]
-    assert "Subject: Hi Bcc: e@x.co" in raw
-    assert "\nBcc:" not in raw
+        with pytest.raises(ValueError, match="Subject"):
+            sym("send_email_smtp")("to@x.co", "Hi\r\nBcc: e@x.co", "body")
+        smtp.assert_not_called()
 
 
 # --- Uploads ----------------------------------------------------------------------------

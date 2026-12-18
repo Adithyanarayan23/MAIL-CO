@@ -48,6 +48,13 @@ def upload_resume():
         if file_size == 0:
             os.remove(temp_path)
             return jsonify({"error": "Uploaded PDF file is empty"}), 400
+        if file_size > config.MAX_ATTACHMENT_SIZE_BYTES:
+            os.remove(temp_path)
+            limit_str = _format_file_size(config.MAX_ATTACHMENT_SIZE_BYTES)
+            return (
+                jsonify({"error": f"Resume PDF exceeds maximum attachment size of {limit_str}"}),
+                400,
+            )
 
         os.replace(temp_path, target_path)
     except Exception:

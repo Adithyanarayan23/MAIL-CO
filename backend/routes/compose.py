@@ -1,21 +1,24 @@
 """Compose routes: one-off email sending and attachment uploads."""
 
-import os
-import smtplib
+import logging
 import time
 from datetime import datetime
-from email import encoders
-from email.mime.base import MIMEBase
-from email.mime.multipart import MIMEMultipart
-from email.mime.text import MIMEText
-from pathlib import Path
 
 from flask import Blueprint, jsonify, request
-from werkzeug.utils import secure_filename
 
 from backend import config
+from backend.email_security import (
+    EmailValidationError,
+    build_validated_email_message,
+    is_blank_without_control_chars,
+    prepare_path_attachments,
+    prepare_stream_attachments,
+    store_unique_uploaded_attachment,
+)
+from backend.mailer import deliver_validated_email_message
 from backend.storage import STORAGE_LOCK, load_emails, save_emails
 
+logger = logging.getLogger(__name__)
 bp = Blueprint("compose", __name__)
 
 
@@ -23,70 +26,61 @@ bp = Blueprint("compose", __name__)
 def send_single_email():
     """Send a single multipart/form-data email from the compose modal with optional file uploads.
 
-    Validates CR/LF injection on To/Subject, transmits via SMTP SSL outside STORAGE_LOCK,
-    and prepends the sent email record to emails.json['sent'].
+    Validates From/To/Subject headers and uploaded attachments via backend.email_security,
+    transmits via SMTP SSL outside STORAGE_LOCK, and prepends the sent record to emails.json.
     """
+    sender_email, app_password, sender_name = config._get_smtp_credentials(
+        default_sender_name="MAIL-CO User"
+    )
+    if not sender_email or not app_password:
+        return jsonify({"error": "Email credentials not configured in .env"}), 400
+
+    data = request.form
+    if "files" in data:
+        # Reject malformed multipart file headers that Werkzeug demoted from request.files
+        # into request.form so an email is never silently sent without its attachment.
+        return jsonify({"error": "Invalid attachment upload payload"}), 400
+    raw_to = data.get("to")
+    raw_subject = data.get("subject")
+    body = data.get("body") or ""
+
+    if is_blank_without_control_chars(raw_to) or is_blank_without_control_chars(raw_subject):
+        return jsonify({"error": "Recipient and Subject are required"}), 400
+
     try:
-        sender_email, app_password, sender_name = config._get_smtp_credentials(
-            default_sender_name="MAIL-CO User"
+        uploaded_files = request.files.getlist("files") if "files" in request.files else []
+        prepared_attachments = prepare_stream_attachments(uploaded_files)
+        msg, clean_sender_email, clean_to = build_validated_email_message(
+            sender_name=sender_name,
+            sender_email=sender_email,
+            recipient_email=raw_to,
+            subject=raw_subject,
+            body=body,
+            attachments=prepared_attachments,
+            require_non_empty_subject=True,
         )
+    except EmailValidationError as exc:
+        return jsonify({"error": str(exc)}), 400
 
-        if not sender_email or not app_password:
-            return jsonify({"error": "Email credentials not configured in .env"}), 400
+    clean_subject = str(msg["Subject"])
 
-        data = request.form
-        to_email = (data.get("to") or "").strip()
-        subject = (data.get("subject") or "").strip()
-        body = data.get("body") or ""
-
-        if not to_email or not subject:
-            return jsonify({"error": "Recipient and Subject are required"}), 400
-
-        # Reject CR/LF characters to prevent arbitrary SMTP header injection
-        if (
-            "@" not in to_email
-            or any(ch in to_email for ch in ("\r", "\n"))
-            or any(ch in subject for ch in ("\r", "\n"))
-        ):
-            return jsonify({"error": "Invalid recipient email or subject"}), 400
-
-        # Create message
-        msg = MIMEMultipart()
-        msg["From"] = f"{sender_name} <{sender_email}>"
-        msg["To"] = to_email
-        msg["Subject"] = subject
-        msg.attach(MIMEText(body, "plain"))
-
-        # Handle file attachments
-        if "files" in request.files:
-            files = request.files.getlist("files")
-            for file in files:
-                if file and file.filename:
-                    filename = secure_filename(file.filename)
-                    if not filename:
-                        continue
-                    part = MIMEBase("application", "octet-stream")
-                    part.set_payload(file.read())
-                    encoders.encode_base64(part)
-                    part.add_header(
-                        "Content-Disposition",
-                        f'attachment; filename="{filename}"',
-                    )
-                    msg.attach(part)
-
+    try:
         # Send email via SMTP outside STORAGE_LOCK so slow network I/O never blocks storage readers
-        with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
-            server.login(sender_email, app_password)
-            server.send_message(msg)
+        deliver_validated_email_message(
+            msg,
+            sender_email=clean_sender_email,
+            app_password=app_password,
+            recipient_email=clean_to,
+        )
 
         # Save to local storage (emails.json) atomically under lock
         with STORAGE_LOCK:
             emails_data = load_emails()
             new_email = {
-                "id": f"sent_{int(time.time()*1000)}",
+                "id": f"sent_{int(time.time() * 1000)}",
                 "sender": "Me",
-                "email": to_email,
-                "subject": subject,
+                "email": clean_to,
+                "subject": clean_subject,
                 "preview": body[:50] + "..." if len(body) > 50 else body,
                 "time": datetime.now().strftime("%I:%M %p"),
                 "date": datetime.now().isoformat(),
@@ -99,26 +93,39 @@ def send_single_email():
             save_emails(emails_data)
 
         return jsonify({"success": True, "message": "Email sent successfully"})
-
-    except Exception as e:
-        return jsonify({"error": f"Failed to send email: {str(e)}"}), 500
+    except Exception as exc:
+        logger.error("Failed to send single email (%s)", type(exc).__name__)
+        return jsonify({"error": "Failed to send email due to a mail delivery error"}), 500
 
 
 @bp.route("/api/compose/send", methods=["POST"])
 def send_composed_email():
     """Send a JSON-payload compose email referencing pre-uploaded attachment paths.
 
-    Enforces directory containment on attachment paths (must reside inside UPLOAD_FOLDER
-    or RESUME_FOLDER) to prevent arbitrary local file exfiltration, and saves failed sends
-    into emails.json['drafts'] for recovery.
+    Uses the centralized email_security validator and builder:
+        - Enforces realpath containment inside UPLOAD_FOLDER or RESUME_FOLDER (blocking symlinks).
+        - Rejects missing, oversized, or non-allowlisted attachments with HTTP 400.
+        - Validates From, To, Subject, and attachment filename headers before SMTP transmission.
+        - Saves failed SMTP deliveries into emails.json['drafts'] without leaking raw exceptions.
     """
-    data = request.json or {}
-    to = data.get("to", "")
-    subject = data.get("subject", "")
-    body = data.get("body", "")
-    attachments = data.get("attachments", [])  # Array of file paths
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Invalid JSON request body"}), 400
 
-    if not to or not subject:
+    raw_to = data.get("to")
+    raw_subject = data.get("subject")
+    body = data.get("body") if data.get("body") is not None else ""
+    attachments = data.get("attachments", [])
+
+    if not isinstance(body, str):
+        return jsonify({"error": "Email body must be a string"}), 400
+
+    if (
+        not isinstance(raw_to, str)
+        or not isinstance(raw_subject, str)
+        or is_blank_without_control_chars(raw_to)
+        or is_blank_without_control_chars(raw_subject)
+    ):
         return jsonify({"error": "To and Subject are required"}), 400
 
     sender_email, app_password, sender_name = config._get_smtp_credentials()
@@ -126,47 +133,39 @@ def send_composed_email():
         return jsonify({"error": "Email credentials not configured"}), 500
 
     try:
-        # Create email message
-        msg = MIMEMultipart()
-        msg["From"] = f"{sender_name} <{sender_email}>"
-        msg["To"] = to
-        msg["Subject"] = subject
-        msg.attach(MIMEText(body, "plain"))
+        prepared_attachments = prepare_path_attachments(
+            attachments,
+            allowed_roots=(config.UPLOAD_FOLDER, config.RESUME_FOLDER),
+        )
+        msg, clean_sender_email, clean_to = build_validated_email_message(
+            sender_name=sender_name,
+            sender_email=sender_email,
+            recipient_email=raw_to,
+            subject=raw_subject,
+            body=body,
+            attachments=prepared_attachments,
+            require_non_empty_subject=True,
+        )
+    except EmailValidationError as exc:
+        return jsonify({"error": str(exc)}), 400
 
-        # Validate attachment containment inside UPLOAD_FOLDER / RESUME_FOLDER before reading
-        for attachment_path in attachments:
-            if not attachment_path:
-                continue
-            resolved_path = os.path.abspath(attachment_path)
-            allowed_dirs = (
-                os.path.abspath(config.UPLOAD_FOLDER),
-                os.path.abspath(config.RESUME_FOLDER),
-            )
-            if not any(resolved_path.startswith(d + os.sep) for d in allowed_dirs):
-                return jsonify({"error": "Invalid attachment path"}), 400
-            if os.path.exists(resolved_path) and os.path.isfile(resolved_path):
-                with open(resolved_path, "rb") as f:
-                    part = MIMEBase("application", "octet-stream")
-                    part.set_payload(f.read())
-                encoders.encode_base64(part)
-                part.add_header(
-                    "Content-Disposition", f'attachment; filename="{Path(resolved_path).name}"'
-                )
-                msg.attach(part)
+    clean_subject = str(msg["Subject"])
 
-        # Send email (outside STORAGE_LOCK)
-        with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
-            server.login(sender_email, app_password)
-            server.sendmail(sender_email, to, msg.as_string())
+    try:
+        deliver_validated_email_message(
+            msg,
+            sender_email=clean_sender_email,
+            app_password=app_password,
+            recipient_email=clean_to,
+        )
 
-        # Save to sent folder atomically
         with STORAGE_LOCK:
             emails_data = load_emails()
             sent_email = {
                 "id": int(time.time() * 1000),
-                "subject": subject,
+                "subject": clean_subject,
                 "sender": sender_name,
-                "email": to,
+                "email": clean_to,
                 "body": body,
                 "preview": body[:100] + "..." if len(body) > 100 else body,
                 "time": datetime.now().strftime("%b %d, %Y"),
@@ -179,44 +178,41 @@ def send_composed_email():
             save_emails(emails_data)
 
         return jsonify({"success": True, "message": "Email sent successfully"})
-
-    except Exception as e:
-        # Save to drafts on failure atomically
+    except Exception as exc:
+        logger.error("Failed to send composed email (%s)", type(exc).__name__)
         with STORAGE_LOCK:
             emails_data = load_emails()
             draft = {
                 "id": int(time.time() * 1000),
-                "subject": subject,
-                "to": to,
+                "subject": clean_subject,
+                "to": clean_to,
                 "body": body,
                 "attachments": attachments,
                 "time": datetime.now().strftime("%b %d, %Y"),
                 "folder": "drafts",
-                "error": str(e),
+                "error": "SMTP delivery failed",
             }
             emails_data.setdefault("drafts", []).insert(0, draft)
             save_emails(emails_data)
 
-        return jsonify({"error": f"Failed to send email: {str(e)}"}), 500
+        return jsonify({"error": "Failed to send email due to a mail delivery error"}), 500
 
 
 @bp.route("/api/compose/upload", methods=["POST"])
 def upload_compose_attachment():
-    """Upload and sanitize an attachment file for the JSON compose endpoint into UPLOAD_FOLDER."""
+    """Validate and save an attachment for the JSON compose endpoint with a unique readable name."""
     if "file" not in request.files:
         return jsonify({"error": "No file provided"}), 400
 
     file = request.files["file"]
-    if not file or not file.filename or file.filename.strip() == "":
+    if not file or is_blank_without_control_chars(file.filename):
         return jsonify({"error": "No file selected"}), 400
 
     try:
-        filename = secure_filename(file.filename)
-        if not filename:
-            return jsonify({"error": "Invalid filename"}), 400
-        filepath = os.path.join(config.UPLOAD_FOLDER, f"compose_{int(time.time())}_{filename}")
-        file.save(filepath)
-
-        return jsonify({"success": True, "filepath": filepath, "filename": filename})
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        filepath, display_name = store_unique_uploaded_attachment(file)
+        return jsonify({"success": True, "filepath": filepath, "filename": display_name})
+    except EmailValidationError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:
+        logger.error("Failed to store compose attachment (%s)", type(exc).__name__)
+        return jsonify({"error": "Failed to upload attachment"}), 500

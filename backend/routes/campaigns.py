@@ -8,6 +8,11 @@ from flask import Blueprint, jsonify, request
 
 from backend.campaigns.sender import execute_campaign_send
 from backend.campaigns.service import _recompute_campaign_delivery_stats
+from backend.email_security import (
+    EmailValidationError,
+    is_blank_without_control_chars,
+    validate_header_text,
+)
 from backend.helpers import (
     _clean_cell_value,
     _format_utc_iso,
@@ -46,11 +51,27 @@ def create_campaign():
     if not isinstance(data, dict):
         data = {}
 
-    campaign_name = _clean_cell_value(data.get("name"))
-    if not campaign_name:
+    raw_name = data.get("name")
+    if is_blank_without_control_chars(raw_name):
         return jsonify({"error": "Campaign name is required"}), 400
+    try:
+        campaign_name = validate_header_text(
+            _clean_cell_value(raw_name) if isinstance(raw_name, str) else raw_name,
+            field_name="Campaign name",
+            max_length=200,
+            allow_empty=False,
+        )
+    except EmailValidationError as exc:
+        return jsonify({"error": str(exc)}), 400
 
-    normalized_recipients = _normalize_recipients_list(data.get("recipients", []))
+    try:
+        normalized_recipients = _normalize_recipients_list(
+            data.get("recipients", []),
+            strict_email=True,
+        )
+    except EmailValidationError as exc:
+        return jsonify({"error": str(exc)}), 400
+
     if not normalized_recipients:
         return jsonify({"error": "At least one valid recipient email is required"}), 400
 

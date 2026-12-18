@@ -8,6 +8,12 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import pandas as pd
 
+from backend.email_security import (
+    EmailValidationError,
+    validate_email_address,
+    validate_header_text,
+)
+
 
 def _utc_now() -> datetime:
     """Return the current timezone-aware UTC datetime."""
@@ -91,7 +97,11 @@ def _format_file_size(file_size: int) -> str:
 
 
 def _clean_cell_value(val: Any) -> str:
-    """Convert a spreadsheet cell or JSON field into a trimmed string, coercing None/NaN to ''."""
+    """Convert a spreadsheet cell or JSON field into a string trimmed of outer spaces/tabs.
+
+    Preserves internal or trailing CR/LF characters so downstream header validators reject
+    line-break injection payloads explicitly instead of silently stripping them.
+    """
     if val is None:
         return ""
     try:
@@ -99,18 +109,17 @@ def _clean_cell_value(val: Any) -> str:
             return ""
     except Exception:
         pass
-    return str(val).strip()
+    return str(val).strip(" \t")
 
 
 def _sanitize_header_text(val: Any) -> str:
-    """Replace CR/LF with a single space and collapse repeated whitespace.
+    """Validate single-line header text, rejecting CR/LF or control characters with ValueError.
 
-    Used on recipient fields and rendered Subject lines to prevent header injection.
+    Tightened from silent line-break replacement so header injection attempts fail closed.
     """
     if val is None:
         return ""
-    no_crlf = str(val).replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
-    return " ".join(no_crlf.split())
+    return validate_header_text(str(val), field_name="Header")
 
 
 def _normalize_header(col_name: Any) -> str:
@@ -123,12 +132,9 @@ def _normalize_header(col_name: Any) -> str:
 
 
 def _is_valid_recipient_email(email_addr: str) -> bool:
-    """Validate basic local@domain.tld structure and reject CR/LF/whitespace SMTP header
-    injection.
-    """
-    if not email_addr or "@" not in email_addr:
+    """Validate single bare RFC 5321/5322 email structure and reject CR/LF/control injection."""
+    try:
+        validate_email_address(email_addr, field_name="Recipient email")
+        return True
+    except EmailValidationError:
         return False
-    if any(ch in email_addr for ch in ("\r", "\n", " ", "\t")):
-        return False
-    local_part, _, domain_part = email_addr.partition("@")
-    return bool(local_part and domain_part and "." in domain_part)

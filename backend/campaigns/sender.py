@@ -5,6 +5,7 @@ outside STORAGE_LOCK; cancellation is checked cooperatively between recipients.
 """
 
 import copy
+import logging
 import os
 import random
 import time
@@ -19,10 +20,18 @@ from backend.campaigns.service import (
     _recompute_campaign_delivery_stats,
     _upsert_campaign_recipient_record,
 )
+from backend.email_security import (
+    EmailValidationError,
+    HeaderValidationError,
+    build_validated_from_header,
+    prepare_path_attachments,
+    render_validated_campaign_template,
+)
 from backend.helpers import (
+    _clean_cell_value,
     _format_utc_iso,
+    _normalize_header,
     _parse_aware_utc_timestamp,
-    _sanitize_header_text,
     _utc_now,
     _validate_timezone_identifier,
 )
@@ -31,6 +40,46 @@ from backend.recipients import _normalize_recipient_entry
 from backend.resume import _get_active_resume_path
 from backend.storage import STORAGE_LOCK, load_campaigns, load_emails, save_campaigns, save_emails
 from backend.templates_engine import _SANDBOXED_JINJA_ENV
+
+logger = logging.getLogger(__name__)
+
+
+def _escape_control_chars_for_label(raw_label: str) -> str:
+    """Escape control characters in an invalid recipient key so it cannot collide with a valid
+    address, collapse to empty on .strip(), or persist raw CR/LF/NUL into campaigns.json.
+    """
+    out: list[str] = []
+    for ch in raw_label:
+        code = ord(ch)
+        if ch == "\r":
+            out.append("\\r")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\x00":
+            out.append("\\x00")
+        elif code < 0x20 or code == 0x7F or (0x80 <= code <= 0x9F) or ch in ("\u2028", "\u2029"):
+            out.append(f"\\u{code:04x}")
+        else:
+            out.append(ch)
+    return "".join(out).strip()
+
+
+def _extract_raw_recipient_label(raw_rec: Any, index: int) -> str:
+    """Derive a non-empty, control-escaped recipient key for error logging when raw_rec fails."""
+    fallback = f"<invalid-recipient-{index + 1}>"
+    if isinstance(raw_rec, dict):
+        normalized_keys = {_normalize_header(k): v for k, v in raw_rec.items()}
+        for alias in config.RECIPIENT_HEADER_ALIASES["email"]:
+            candidate = _clean_cell_value(normalized_keys.get(alias))
+            if candidate:
+                escaped = _escape_control_chars_for_label(candidate)
+                return escaped or fallback
+    elif isinstance(raw_rec, str):
+        candidate = _clean_cell_value(raw_rec)
+        if candidate:
+            escaped = _escape_control_chars_for_label(candidate)
+            return escaped or fallback
+    return fallback
 
 
 def execute_campaign_send(
@@ -42,23 +91,16 @@ def execute_campaign_send(
 
     Architecture & Concurrency Design:
         - Phase 1 (under STORAGE_LOCK): Validates claim ownership, cancellation flags, SMTP
-          credentials, Jinja2 template syntax, active PDF resume (when attachResume=True), and
-          pending unsent recipients; transitions status to 'sending' and persists immediately.
-        - Phase 2 (outside STORAGE_LOCK): Renders personalized templates, sends via SMTP,
-          checks cooperative cancelRequested flags between recipients, and sleeps throttle
-          intervals without holding STORAGE_LOCK. Briefly acquires STORAGE_LOCK after each
-          recipient to flush delivery state and Sent folder entries to disk.
+          credentials and From header safety, Jinja2 template syntax, active PDF resume
+          containment/size (when attachResume=True), and recipient work items; transitions
+          status to 'sending' and persists immediately.
+        - Phase 2 (outside STORAGE_LOCK): Validates per-recipient email/template variables and
+          final rendered Subject header immediately before sending via SMTP, marking any
+          rejected recipient 'failed' with a validation reason while continuing the campaign.
+          Checks cooperative cancelRequested flags between recipients and sleeps throttle
+          intervals without holding STORAGE_LOCK.
         - Phase 3 (under STORAGE_LOCK): Clears claimToken, recomputes canonical delivery counts,
           and persists terminal status ('cancelled', 'failed', or 'completed').
-
-    Args:
-        campaign_id: Numeric ID of the campaign to execute.
-        _claim_token: UUID hex token proving pre-claimed ownership when called by the scheduler.
-        _execution_source: 'scheduler' persists status='failed' on any preflight failure so bad
-            campaigns are never retried endlessly; 'manual' keeps 'draft' on missing resume.
-
-    Returns:
-        Tuple of (response_dict, http_status_code).
     """
     sender_email, app_password, sender_name = config._get_smtp_credentials()
     template_path = config.EMAIL_TEMPLATE_FILE
@@ -124,6 +166,11 @@ def execute_campaign_send(
         if not sender_email or not app_password:
             return _fail_preflight("Email credentials not configured", 500)
 
+        try:
+            build_validated_from_header(sender_name, sender_email)
+        except EmailValidationError as exc:
+            return _fail_preflight(str(exc), 400)
+
         if not os.path.isfile(template_path):
             return _fail_preflight("Email template not found", 500)
 
@@ -134,7 +181,8 @@ def execute_campaign_send(
                 return _fail_preflight("Email template is empty", 500)
             template = _SANDBOXED_JINJA_ENV.from_string(raw_template)
         except (OSError, TemplateError) as exc:
-            return _fail_preflight(f"Invalid or unreadable email template: {exc}", 500)
+            logger.warning("Failed to compile email template (%s)", type(exc).__name__)
+            return _fail_preflight("Invalid or unreadable email template", 500)
 
         attach_resume_enabled = bool(campaign.get("attachResume", False))
         resume_path = None
@@ -147,24 +195,61 @@ def execute_campaign_send(
                     "Please upload a PDF resume in Profile & Resume first."
                 )
                 return _fail_preflight(err_msg, 400)
+            try:
+                prepare_path_attachments(
+                    [resume_path],
+                    allowed_roots=(config.RESUME_FOLDER,),
+                )
+            except EmailValidationError as exc:
+                return _fail_preflight(str(exc), 400)
 
-        # Normalize & deduplicate campaign recipients while preserving structured fields
+        # Build deduplicated recipient work items while preserving invalid entries so they are
+        # explicitly marked 'failed' with a reason during Phase 2 rather than silently dropped.
         raw_recipients_list = campaign.get("recipients")
         if not isinstance(raw_recipients_list, list):
             raw_recipients_list = []
 
-        valid_recipients = []
-        seen_recipient_keys = set()
-        for raw_rec in raw_recipients_list:
-            parsed = _normalize_recipient_entry(raw_rec)
-            if not parsed:
+        work_items: list[dict[str, Any]] = []
+        seen_recipient_keys: set[str] = set()
+        for raw_idx, raw_rec in enumerate(raw_recipients_list):
+            if (
+                isinstance(raw_rec, str)
+                and not raw_rec.strip(" \t")
+                and "\r" not in raw_rec
+                and "\n" not in raw_rec
+                and "\x00" not in raw_rec
+            ):
                 continue
-            key = parsed["email"].lower()
-            if key not in seen_recipient_keys:
-                seen_recipient_keys.add(key)
-                valid_recipients.append(parsed)
+            try:
+                parsed = _normalize_recipient_entry(raw_rec, strict_email=True)
+                if not parsed:
+                    continue
+                key = parsed["email"].lower()
+                if key not in seen_recipient_keys:
+                    seen_recipient_keys.add(key)
+                    work_items.append(
+                        {
+                            "recipient_key": parsed["email"],
+                            "dedup_key": key,
+                            "parsed": parsed,
+                            "validation_error": None,
+                        }
+                    )
+            except EmailValidationError as exc:
+                label = _extract_raw_recipient_label(raw_rec, raw_idx)
+                key = label.strip().lower() or f"<invalid-recipient-{raw_idx + 1}>"
+                if key not in seen_recipient_keys:
+                    seen_recipient_keys.add(key)
+                    work_items.append(
+                        {
+                            "recipient_key": label,
+                            "dedup_key": key,
+                            "parsed": None,
+                            "validation_error": str(exc),
+                        }
+                    )
 
-        if not valid_recipients:
+        if not work_items:
             return _fail_preflight(
                 "Campaign has no valid recipients to send", 400, force_failed_status=True
             )
@@ -176,13 +261,13 @@ def execute_campaign_send(
             if isinstance(rec, dict) and rec.get("status") == "sent" and rec.get("recipient")
         }
         pending_recipients = [
-            rec for rec in valid_recipients if rec["email"].lower() not in already_sent_keys
+            item for item in work_items if item["dedup_key"] not in already_sent_keys
         ]
-        skipped_count = len(valid_recipients) - len(pending_recipients)
+        skipped_count = len(work_items) - len(pending_recipients)
 
         if not pending_recipients:
             total_sent, total_failed = _recompute_campaign_delivery_stats(
-                campaign, len(valid_recipients)
+                campaign, len(work_items)
             )
             campaign["status"] = "completed"
             campaign["completedAt"] = campaign.get("completedAt") or datetime.now().isoformat()
@@ -208,15 +293,17 @@ def execute_campaign_send(
         elif not campaign.get("startedAt"):
             campaign["startedAt"] = datetime.now().isoformat()
         campaign["lastError"] = None
-        _recompute_campaign_delivery_stats(campaign, len(valid_recipients))
+        _recompute_campaign_delivery_stats(campaign, len(work_items))
         save_campaigns(campaigns)
 
     # Phase 2: Execute SMTP sends OUTSIDE STORAGE_LOCK so locks are never held across network/sleep
     newly_sent_count = 0
     last_error_msg = None
     stopped_by_cancel = False
+    had_validation_failure = False
+    had_transport_failure = False
 
-    for idx, parsed_recipient in enumerate(pending_recipients):
+    for idx, work_item in enumerate(pending_recipients):
         # Cooperative cancellation check before sending next recipient
         with STORAGE_LOCK:
             campaigns_check = load_campaigns()
@@ -229,47 +316,47 @@ def execute_campaign_send(
         if stopped_by_cancel:
             break
 
-        email_addr = parsed_recipient["email"]
-        name = _sanitize_header_text(parsed_recipient["name"])
-        company = _sanitize_header_text(parsed_recipient["company"])
-        position = _sanitize_header_text(parsed_recipient["position"])
-        industry = _sanitize_header_text(parsed_recipient["industry"])
-        location = _sanitize_header_text(parsed_recipient["location"])
-
-        # Only populate non-empty recipient keys so Jinja2 `default('...', true)` fallbacks
-        # trigger cleanly without leaking email usernames into greetings or company names.
-        context = {
-            "interest": "AI and Web Development",
-            "skills": "Python, Machine Learning, and Web Development",
-            "resume_attached": bool(resume_path),
-        }
-        if name:
-            context["name"] = name
-            context["Name"] = name
-        if company:
-            context["company_name"] = company
-            context["company"] = company
-            context["Company"] = company
-        if position:
-            context["position"] = position
-            context["Position"] = position
-        if industry:
-            context["industry"] = industry
-            context["Industry"] = industry
-        if location:
-            context["location"] = location
-            context["Location"] = location
+        recipient_label = work_item["recipient_key"]
 
         try:
-            rendered = template.render(**context)
-            if "\n\n" in rendered:
-                subject_line, body = rendered.split("\n\n", 1)
-            else:
-                parts = rendered.split("\n", 1)
-                subject_line = parts[0]
-                body = parts[1] if len(parts) > 1 else ""
+            if work_item["validation_error"] is not None:
+                raise HeaderValidationError(work_item["validation_error"])
 
-            subject = _sanitize_header_text(subject_line.replace("Subject:", ""))
+            parsed_recipient = work_item["parsed"]
+            email_addr = parsed_recipient["email"]
+            recipient_label = email_addr
+
+            name = parsed_recipient["name"]
+            company = parsed_recipient["company"]
+            position = parsed_recipient["position"]
+            industry = parsed_recipient["industry"]
+            location = parsed_recipient["location"]
+
+            # Only populate non-empty recipient keys so Jinja2 `default('...', true)` fallbacks
+            # trigger cleanly without leaking email usernames into greetings or company names.
+            context: dict[str, Any] = {
+                "interest": "AI and Web Development",
+                "skills": "Python, Machine Learning, and Web Development",
+                "resume_attached": bool(resume_path),
+            }
+            if name:
+                context["name"] = name
+                context["Name"] = name
+            if company:
+                context["company_name"] = company
+                context["company"] = company
+                context["Company"] = company
+            if position:
+                context["position"] = position
+                context["Position"] = position
+            if industry:
+                context["industry"] = industry
+                context["Industry"] = industry
+            if location:
+                context["location"] = location
+                context["Location"] = location
+
+            subject, body = render_validated_campaign_template(raw_template, template, context)
 
             send_email_smtp(email_addr, subject, body, resume_path)
             newly_sent_count += 1
@@ -287,7 +374,7 @@ def execute_campaign_send(
                         status="sent",
                         resume_attached=bool(resume_path),
                     )
-                    _recompute_campaign_delivery_stats(target_campaign, len(valid_recipients))
+                    _recompute_campaign_delivery_stats(target_campaign, len(work_items))
                     cancel_requested_during_send = bool(
                         target_campaign.get("cancelRequested")
                         or target_campaign.get("status") == "cancelled"
@@ -322,8 +409,23 @@ def execute_campaign_send(
                 wait = random.uniform(config.DELAY_SECONDS_MIN, config.DELAY_SECONDS_MAX)
                 time.sleep(wait)
 
-        except Exception as e:
-            last_error_msg = str(e)
+        except Exception as exc:
+            if isinstance(exc, EmailValidationError):
+                had_validation_failure = True
+                last_error_msg = str(exc)
+            elif isinstance(exc, TemplateError):
+                had_transport_failure = True
+                logger.warning(
+                    "Campaign %s template render error (%s)", campaign_id, type(exc).__name__
+                )
+                last_error_msg = "Email template rendering failed for recipient"
+            else:
+                had_transport_failure = True
+                logger.warning(
+                    "Campaign %s SMTP delivery error (%s)", campaign_id, type(exc).__name__
+                )
+                last_error_msg = "SMTP delivery failed"
+
             cancel_requested_during_error = False
             with STORAGE_LOCK:
                 campaigns = load_campaigns()
@@ -331,11 +433,11 @@ def execute_campaign_send(
                 if target_campaign is not None:
                     _upsert_campaign_recipient_record(
                         target_campaign,
-                        email_addr,
+                        recipient_label,
                         status="failed",
                         error_msg=last_error_msg,
                     )
-                    _recompute_campaign_delivery_stats(target_campaign, len(valid_recipients))
+                    _recompute_campaign_delivery_stats(target_campaign, len(work_items))
                     cancel_requested_during_error = bool(
                         target_campaign.get("cancelRequested")
                         or target_campaign.get("status") == "cancelled"
@@ -355,13 +457,13 @@ def execute_campaign_send(
 
         target_campaign["claimToken"] = None
         total_sent, total_failed = _recompute_campaign_delivery_stats(
-            target_campaign, len(valid_recipients)
+            target_campaign, len(work_items)
         )
         target_campaign["resumeAttached"] = bool(resume_path) if total_sent > 0 else False
 
         is_cancelled = stopped_by_cancel or (
             (target_campaign.get("cancelRequested") or target_campaign.get("status") == "cancelled")
-            and (total_sent + total_failed) < len(valid_recipients)
+            and (total_sent + total_failed) < len(work_items)
         )
 
         if is_cancelled:
@@ -394,6 +496,7 @@ def execute_campaign_send(
                 f"Failed to send to all {total_failed} recipient(s). Last error: {last_error_msg}"
             )
             save_campaigns(campaigns)
+            failure_http_status = 400 if (had_validation_failure and not had_transport_failure) else 500
             return {
                 "success": False,
                 "error": target_campaign["lastError"],
@@ -402,14 +505,14 @@ def execute_campaign_send(
                 "failed": total_failed,
                 "resumeAttached": False,
                 "campaign": copy.deepcopy(target_campaign),
-            }, 500
+            }, failure_http_status
 
         target_campaign["status"] = "completed"
         target_campaign["completedAt"] = datetime.now().isoformat()
         if total_failed > 0:
             target_campaign["partialFailure"] = True
             target_campaign["lastError"] = (
-                f"Partial failure: {total_failed} of {len(valid_recipients)} recipient(s) failed. "
+                f"Partial failure: {total_failed} of {len(work_items)} recipient(s) failed. "
                 f"Last error: {last_error_msg}"
             )
         else:

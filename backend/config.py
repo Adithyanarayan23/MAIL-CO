@@ -127,6 +127,28 @@ DELAY_SECONDS_MAX = 8
 BATCH_SIZE = 100
 BATCH_BREAK_SECONDS = 300
 
+# Outbound email attachment security policy
+ALLOWED_ATTACHMENT_EXTENSIONS = frozenset(
+    {
+        ".pdf",
+        ".doc",
+        ".docx",
+        ".txt",
+        ".md",
+        ".rtf",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".csv",
+        ".xlsx",
+        ".ppt",
+        ".pptx",
+    }
+)
+MAX_ATTACHMENT_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB per attachment (shared with resume upload)
+MAX_TOTAL_ATTACHMENTS_BYTES = 15 * 1024 * 1024  # 15 MB combined attachments per email
+MAX_ATTACHMENTS_COUNT = 5
+
 # Gmail API OAuth scopes and credential file paths
 # gmail.modify covers getProfile, messages.list/get and label changes (STARRED/UNREAD).
 # Outbound mail uses SMTP, so gmail.send is not required.
