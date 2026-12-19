@@ -155,6 +155,11 @@ MAX_ATTACHMENTS_COUNT = 5
 SCOPES = ["https://www.googleapis.com/auth/gmail.modify"]
 CLIENT_SECRETS_FILE = "client_secret.json"  # User needs to create this from Google Cloud Console
 CREDENTIALS_FILE = "gmail_credentials.json"
+GMAIL_REDIRECT_URI = "http://localhost:5001/api/gmail/callback"
+MAX_PENDING_OAUTH_STATES = 32
+GMAIL_CREDENTIAL_LOCK_TIMEOUT_SECONDS = 10.0
+GMAIL_REFRESH_TIMEOUT_SECONDS = 10.0
+STALE_TEMP_MIN_AGE_SECONDS = 600.0
 
 # Canonical header alias mapping for CSV/Excel recipient imports
 RECIPIENT_HEADER_ALIASES = {

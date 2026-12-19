@@ -1,6 +1,6 @@
 # MAIL-CO Engineering Roadmap (`docs/ROADMAP.md`)
 
-> **Current Milestone**: **Phase 0 Complete** (Frontend modularization Subphases A–F, backend/frontend architecture & API/storage/security documentation, repository-wide audit, and approved Phase 2 background sending specification).
+> **Current Milestone**: **Phase 1 In Progress — Steps 1.1 & 1.2 Complete** (Phase 0 complete; Step 1.1 Email Header, Template & Attachment Security and Step 1.2 Credential, OAuth & Atomic Persistence Security completed).
 
 ---
 
@@ -34,7 +34,7 @@ flowchart LR
 
 ## Phase 1 — Security & Lifecycle Hardening
 
-> **Reference**: [docs/SECURITY.md §3](./SECURITY.md#3-priority-ordered-phase-1-fix-list) and [docs/FRONTEND_ARCHITECTURE.md §11](./FRONTEND_ARCHITECTURE.md#read-only-frontend-readability--maintainability-audit).
+> **Reference**: [docs/SECURITY.md §4](./SECURITY.md#4-priority-ordered-phase-1-fix-list) and [docs/FRONTEND_ARCHITECTURE.md §11](./FRONTEND_ARCHITECTURE.md#read-only-frontend-readability--maintainability-audit).
 
 ### Step 1.1 — Outbound Header & Attachment Sanitization (`P1-01`, `P1-06`) — **COMPLETED**
 - **Implemented**:
@@ -43,14 +43,13 @@ flowchart LR
 - **Verified Tests ([tests/test_phase1_step1_1_email_security.py](../tests/test_phase1_step1_1_email_security.py) & [tests/test_phase_a_security.py](../tests/test_phase_a_security.py))**:
   - Covered CR/LF/NUL/multi-address injection across all 4 sending paths, `{% set %}` Jinja compatibility, Unicode names/subjects/bodies/RFC 2231 attachments, missing/oversized/disallowed/out-of-folder/symlink-escaped/TOCTOU-swapped/Windows-device attachments, rejected campaign recipient stats & retry idempotency, and SMTP error redaction.
 
-### Step 1.2 — Atomic Credential/Template Writes, OAuth Hardening & File Permissions (`P1-02`, `P1-03`, `P1-07`)
-- **Implementation**:
-  - Add `CREDENTIALS_LOCK` and atomic sibling temp-file + `os.fsync` + `os.replace` helper setting `0o600` file mode for `gmail_credentials.json` in `backend/gmail_service.py` and `backend/routes/gmail.py` (and atomic temp-file writes for `email_template.txt` in `backend/routes/templates.py`).
-  - Validate `FRONTEND_URL` in `gmail_callback()` against `ALLOWED_ORIGINS` and cap `_OAUTH_PENDING_STATES` at `32` entries.
-- **Tests (`tests/test_phase1_security.py`)**:
-  - Concurrent simulated `get_gmail_service()` refreshes serialize cleanly without partial JSON writes and apply owner-only mode bits where supported.
-  - Untrusted `FRONTEND_URL=https://evil.example` falls back to trusted `http://localhost:3000` in `gmail_callback()`.
-  - Creating `> 32` OAuth states evicts oldest entries cleanly without unbounded memory growth.
+### Step 1.2 — Credential, OAuth & Atomic Persistence Security (`P1-02`, `P1-03`, `P1-04` OAuth/Template, `P1-07`, `P1-11`) — **COMPLETED**
+- **Implemented**:
+  - Unified crash-safe atomic file writer (`atomic_write_bytes` / `atomic_write_text` in [backend/storage.py](../backend/storage.py)) reused across `campaigns.json`, `emails.json`, `gmail_credentials.json`, and `email_template.txt` (sibling `.mailco-tmp-*.tmp` temp file, explicit UTF-8 binary write without OS newline translation, `flush()` + `os.fsync()`, bounded Windows `PermissionError` retry on `os.replace()`, POSIX `0o600` credential permissions + directory `fsync`, `finally` temp cleanup preserving previous valid files on failure, and restricted startup `cleanup_stale_temp_files()` in [app.py](../app.py) targeting only inactive MAIL-CO temp files older than 10 minutes).
+  - Shared `CREDENTIALS_LOCK` in [backend/gmail_service.py](../backend/gmail_service.py) with bounded `10s` acquisition timeout, fail-fast `LockOrderingError` if `STORAGE_LOCK` is held, double-checked disk re-read on refresh so concurrent callers perform at most one HTTP refresh (`10s` `_BoundedTimeoutRequest`) and never overwrite fresh OAuth callback tokens, and `TEMPLATE_LOCK` atomic template persistence in [backend/routes/templates.py](../backend/routes/templates.py).
+  - Hardened OAuth flow in [backend/routes/gmail.py](../backend/routes/gmail.py) & [backend/security.py](../backend/security.py): `Origin`/`Referer` validation (`403`) on `GET /api/gmail/auth`, fixed server-side `config.GMAIL_REDIRECT_URI`, `secrets.compare_digest` single-use PKCE state consumption (`600s` TTL), `32`-state pending capacity (`429` after purging expired entries, never evicting valid states), `error=access_denied` & granted-scope verification (`verify_granted_oauth_scopes`), `FRONTEND_URL` validation against `ALLOWED_ORIGINS` (exact `targetOrigin` in `postMessage`, never `"*"`), `Cache-Control: no-store` + `Referrer-Policy: no-referrer`, and `OAuthCallbackAccessLogFilter` + category-only OAuth exception logging (`classify_oauth_exception`).
+- **Verified Tests ([tests/test_phase1_step1_2_oauth_atomic_security.py](../tests/test_phase1_step1_2_oauth_atomic_security.py))**:
+  - Covered atomic bytes/UTF-8 writes, POSIX `0o600` enforcement, failed/interrupted swap preservation, Windows `PermissionError` retry, restricted stale-temp sweep safety, 8-thread barrier single-flight credential refresh, callback-vs-refresh race safety, lock-ordering & timeout protection, invalid/expired/reused OAuth states, `32`-slot capacity (`429` without eviction), `/api/gmail/auth` `Origin` checks, unapproved `FRONTEND_URL` fallback, `access_denied` & scope mismatch rejection, PKCE round-trip, sentinel secret redaction across app/Werkzeug logs & HTTP responses, and atomic template saves.
 
 ### Step 1.3 — Ephemeral Upload Parsing, Input Bounds, Rate Limits & Error Redaction (`P1-04`, `P1-05`, `P1-08`, `P1-09`, `P1-10`, `P1-11`)
 - **Implementation**:

@@ -10,7 +10,7 @@ Enforced globally on `/api/*` by `_enforce_local_api_security()` ([backend/secur
 
 - **Base URL**: `http://127.0.0.1:5001/api` (proxied from `http://localhost:3000/api` by Vite).
 - **`Host` Allowlist (all methods except `OPTIONS`)**: Must be `localhost`, `localhost:5001`, `127.0.0.1`, or `127.0.0.1:5001`; otherwise returns `403 {"error": "Untrusted Host header"}`.
-- **CSRF & `Origin` Protection (`POST`, `PUT`, `PATCH`, `DELETE`, plus `Origin`/`Referer` on `GET /api/session`)**:
+- **CSRF & `Origin` Protection (`POST`, `PUT`, `PATCH`, `DELETE`, plus `Origin`/`Referer` on `GET /api/session` and `GET /api/gmail/auth`)**:
   - Requires `Origin` (or `Referer` origin fallback) in `ALLOWED_ORIGINS` (`http://localhost:{3000,3001,5173}` or `http://127.0.0.1:{3000,3001,5173}`).
   - State-changing requests require header `X-MailCo-Token: <token>` matching `SESSION_CSRF_TOKEN`, else `403 {"error": "Missing or invalid CSRF token"}`.
 - **Request & Attachment Limits**:
@@ -50,8 +50,8 @@ Enforced globally on `/api/*` by `_enforce_local_api_security()` ([backend/secur
 | `GET /api/resume` | `backend/routes/resume.py:get_resume` | No | — | `200 { name, filename, filepath, size, uploadedAt, metadata: null }`; `404 {"error": "No resume found"}` |
 | `POST /api/resume/upload` | `backend/routes/resume.py:upload_resume` | Yes | `multipart/form-data` (`file`: PDF starting with `%PDF-`) | `200 { success: true, name, filename, filepath, size, uploadedAt, metadata: null }`; `400` missing file, non-`.pdf`, invalid `%PDF-` magic bytes, 0-byte file, or `> 10 MB` PDF | |
 | `DELETE /api/resume/<filename>` | `backend/routes/resume.py:delete_resume` | Yes | — | `200 {"success": true}`; `400` invalid/non-PDF filename; `404` file not found |
-| `GET /api/template` | `backend/routes/templates.py:get_template` | No | — | `200 { success: true, content: str }`; `500` read error |
-| `POST /api/template` | `backend/routes/templates.py:save_template` | Yes | JSON `{ content: str }` | `200 {"success": true}`; `400` Jinja2 syntax error (with line number), sandbox `SecurityError`, or sample-render failure; `500` write error |
+| `GET /api/template` | `backend/routes/templates.py:get_template` | No | — | `200 { success: true, content: str }`; `500` sanitized read error |
+| `POST /api/template` | `backend/routes/templates.py:save_template` | Yes | JSON `{ content: str }` | `200 {"success": true}` (atomic UTF-8 write under `TEMPLATE_LOCK`); `400` invalid JSON body, Jinja2 syntax error (with line number), sandbox `SecurityError`, or sample-render failure; `503` template save lock busy; `500` sanitized write error (previous valid template preserved) |
 
 ---
 
@@ -60,9 +60,9 @@ Enforced globally on `/api/*` by `_enforce_local_api_security()` ([backend/secur
 | Method & Path | Handler (`file:function`) | CSRF | Request Payload | Success & Error Responses |
 | :--- | :--- | :---: | :--- | :--- |
 | `GET /api/gmail/status` | `backend/routes/gmail.py:gmail_status` | No | — | `200 {"connected": true, "email": "..."}` or `200 {"connected": false}` |
-| `GET /api/gmail/auth` | `backend/routes/gmail.py:gmail_auth` | No | — | `200 {"auth_url": "...", "state": "..."}`; `400` missing `client_secret.json`; `500` OAuth init failure |
-| `GET /api/gmail/callback` | `backend/routes/gmail.py:gmail_callback` | No (PKCE `state` validated) | Query `?code=...&state=...` (or `?error=...`) | `200 text/html` redirect/postMessage to frontend; `400` OAuth error, missing `code`, invalid/expired `state`, or missing `client_secret.json`; `500` token exchange failure |
-| `POST /api/emails/sync` | `backend/routes/emails.py:sync_emails` | Yes | — | `200 { success: true, synced, inbox, sent }`; `401 {"error": "Gmail not connected"}`; `500` Gmail API error |
+| `GET /api/gmail/auth` | `backend/routes/gmail.py:gmail_auth` | Trusted `Origin`/`Referer` required | — | `200 {"auth_url": "...", "state": "..."}` (uses fixed `config.GMAIL_REDIRECT_URI`); `400` missing `client_secret.json`; `403` missing/untrusted `Origin` or `Referer`; `429` `32` valid pending OAuth states already active (expired states purged first, valid states never evicted); `500` sanitized OAuth init error |
+| `GET /api/gmail/callback` | `backend/routes/gmail.py:gmail_callback` | No (constant-time PKCE `state` validated) | Query `?code=...&state=...&scope=...` (or `?error=...`) | `200 text/html` (`Cache-Control: no-store`, `Referrer-Policy: no-referrer`) redirecting/postMessaging to `ALLOWED_ORIGINS`-validated frontend origin (never `"*"`); `400` `error=access_denied` (or provider error), missing/invalid `code`, invalid/expired/reused `state`, granted-scope mismatch against `config.SCOPES`, or missing `client_secret.json`; `503` credential lock timeout; `500` sanitized token exchange or persistence error (Werkzeug access-log query strings redacted) |
+| `POST /api/emails/sync` | `backend/routes/emails.py:sync_emails` | Yes | — | `200 { success: true, synced, inbox, sent }`; `401 {"error": "Gmail not connected"}`; `500` sanitized Gmail API / sync error |
 | `GET /api/emails` | `backend/routes/emails.py:get_emails` | No | Query `?folder=inbox\|sent\|drafts\|starred\|all` (default `inbox`) | `200 Array<EmailRecord>` |
 | `POST /api/emails/<email_id>/star` | `backend/routes/emails.py:toggle_star_email` | Yes | — | `200 { success: true, starred: bool }`; `404` email not found |
 | `POST /api/emails/<email_id>/read` | `backend/routes/emails.py:toggle_read_email` | Yes | Optional JSON `{ read?: bool }` (toggles if omitted) | `200 { success: true, read: bool }`; `404` email not found |

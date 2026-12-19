@@ -19,7 +19,7 @@ from backend.routes.health import bp as health_bp
 from backend.routes.recipients import bp as recipients_bp
 from backend.routes.resume import bp as resume_bp
 from backend.routes.templates import bp as templates_bp
-from backend.security import ALLOWED_ORIGINS
+from backend.security import ALLOWED_ORIGINS, install_oauth_log_redaction_filter
 from backend.security import bp as security_bp
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -29,6 +29,7 @@ def create_app() -> Flask:
     """Create the Flask app, ensure runtime folders exist and register all blueprints."""
     app = Flask("app", root_path=str(PROJECT_ROOT))
     app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024  # 16 MB max upload size
+    install_oauth_log_redaction_filter(app)
     CORS(
         app,
         resources={r"/api/*": {"origins": ALLOWED_ORIGINS}},

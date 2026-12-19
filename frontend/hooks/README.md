@@ -19,7 +19,7 @@ No domain hook ever imports another domain hook or receives `setCurrentPage`. Cr
 | `useLatest.js` | 30 | `ref` (`{ current: T }`) | `react` (`useEffect`, `useLayoutEffect`, `useRef`) | `value` (any latest prop, callback, or snapshot) |
 | `useResume.js` | 146 | `resume`, `resumeLoading`, `isMountedRef` | `react`, `../services/api.js`, `./useLatest.js` | None |
 | `useEmails.js` | 229 | `activeFolder`, `selectedEmail`, `emails`, `searchQuery`, `isMountedRef` + derived `folderCounts`, `folders`, `filteredEmails` | `react`, `../constants/navigation.js`, `../services/api.js`, `../utils/emailHelpers.js`, `./useLatest.js` | None |
-| `useGmail.js` | 128 | `gmailConnected`, `gmailEmail`, `syncing`, `isMountedRef` | `react`, `../services/api.js`, `./useLatest.js` | `{ refreshEmails, navigateToUrl }` |
+| `useGmail.js` | 264 | `gmailConnected`, `gmailEmail`, `syncing`, `isMountedRef`, `popupWindowRef`, `popupPollTimerRef` | `react`, `../services/api.js`, `./useLatest.js` | `{ refreshEmails, navigateToUrl, openPopup, popupPollMs }` |
 | `useCompose.js` | 177 | `isComposeOpen`, `composeMinimized`, `composeTo`, `composeSubject`, `composeBody`, `composeAttachments`, `sending`, `fileInputRef`, `isMountedRef` | `react`, `../services/api.js`, `./useLatest.js` | `{ refreshEmails }` |
 | `useCampaigns.js` | 616 | `campaigns`, `selectedCampaign`, `campaignsLoading`, `campaignAction`, `campaignNotice`, `isMountedRef`, `lifecycleGenRef`, `actionLockRef`, `prevCampaignSnapRef`, `suppressNextAutoEmailSyncRef`, `campaignRefreshControllerRef` + derived `hasLiveScheduledOrSending`, `activeSelectedCampaign` | `react`, `../services/api.js`, `../services/campaignRefresh.js`, `../utils/campaignStatus.js`, `../utils/dateTime.js`, `./useLatest.js` | `{ refreshEmails, isPollingEnabled, onCampaignCreated }` |
 
@@ -47,8 +47,9 @@ No domain hook ever imports another domain hook or receives `setCurrentPage`. Cr
   - `toggleRead(emailId, explicitRead?)`: Optimistically updates `read` on `emails` and `selectedEmail`, calls `POST /api/emails/:id/read`, and rolls back to `previousRead` on API failure.
   - Narrow UI/navigation helpers: `handleEmailClick(email)`, `clearSelectedEmail()`, `selectFolder(folderId)`, `resetToInbox()`.
 
-### `useGmail({ refreshEmails, navigateToUrl } = {})`
-- **Inputs**: Optional `refreshEmails` callback and `navigateToUrl` redirect helper (defaults to `window.location.href = url`).
+### `useGmail({ refreshEmails, navigateToUrl, openPopup, popupPollMs } = {})`
+- **Inputs**: Optional `refreshEmails` callback, `navigateToUrl` full-window redirect fallback (defaults to `window.location.href = url`), optional `openPopup` popup launcher, and `popupPollMs` closure poll interval (`500ms` default).
+- **OAuth Message Security**: Registers a `window` `message` listener (cleaned up on unmount) that accepts `gmail_connected` and `gmail_oauth_error` events **only** from exact expected callback origins (`resolveExpectedOAuthCallbackOrigins()`, never wildcards) and, when a popup window was opened, requires `event.source === popupWindowRef.current`; also monitors `popup.closed` to re-check `/api/gmail/status` on manual popup closure.
 - **Returns**: `gmailConnected`, `gmailEmail`, `syncing`, `checkGmailStatus()`, `connectGmail()`, `syncEmails()`.
 
 ### `useCompose({ refreshEmails } = {})`

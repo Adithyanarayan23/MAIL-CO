@@ -24,6 +24,7 @@ campaigns.json
 emails.json
 sent_log.csv
 scheduler.lock
+.mailco-tmp-*.tmp
 *.tmp
 drafts/
 uploads/

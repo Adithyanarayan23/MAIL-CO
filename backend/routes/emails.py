@@ -100,8 +100,12 @@ def sync_emails():
                 else:
                     new_emails.append(email_obj)
 
-            except Exception as e:
-                logger.warning("Error processing message %s: %s", msg.get("id"), e)
+            except Exception as exc:
+                logger.warning(
+                    "Error processing synced Gmail message %s (%s)",
+                    msg.get("id"),
+                    type(exc).__name__,
+                )
                 continue
 
         # Merge with existing emails atomically under lock (avoid holding lock during
@@ -134,10 +138,13 @@ def sync_emails():
             }
         )
 
-    except HttpError as e:
-        return jsonify({"error": f"Gmail API error: {str(e)}"}), 500
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    except HttpError as exc:
+        status = getattr(getattr(exc, "resp", None), "status", "unknown")
+        logger.warning("Gmail API sync HttpError (status=%s)", status)
+        return jsonify({"error": "Gmail API error while synchronizing messages"}), 500
+    except Exception as exc:
+        logger.error("Unexpected Gmail sync error (%s)", type(exc).__name__)
+        return jsonify({"error": "Failed to synchronize emails"}), 500
 
 
 def _normalize_email_record(item: Any, default_folder: str = "inbox") -> dict[str, Any] | None:

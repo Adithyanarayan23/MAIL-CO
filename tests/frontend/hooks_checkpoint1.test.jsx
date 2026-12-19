@@ -247,12 +247,126 @@ describe('useGmail', () => {
     expect(refresh2).toHaveBeenCalledTimes(1);
     expect(result.current.syncing).toBe(false);
 
-    // connectGmail navigates to returned OAuth URL
+    // connectGmail navigates to returned OAuth URL when no popup opener is supplied
     apiRequest.mockResolvedValueOnce({ auth_url: 'https://accounts.google.com/o/oauth2/auth?state=xyz' });
     await act(async () => {
       await result.current.connectGmail();
     });
     expect(navigateToUrl).toHaveBeenCalledWith('https://accounts.google.com/o/oauth2/auth?state=xyz');
+  });
+
+  it('validates postMessage origin and popup source, handles success/denial/failure, and refreshes on popup closure', async () => {
+    vi.useFakeTimers();
+    try {
+      const refreshEmails = vi.fn();
+      const navigateToUrl = vi.fn();
+      const fakePopup = { closed: false, postMessage: vi.fn(), window: null };
+      fakePopup.window = fakePopup;
+      const openPopup = vi.fn(() => fakePopup);
+
+      const { result, unmount } = renderHook(
+        () => useGmail({ refreshEmails, navigateToUrl, openPopup, popupPollMs: 100 }),
+        { wrapper: StrictWrapper }
+      );
+
+      // 1. Open OAuth popup
+      apiRequest.mockResolvedValueOnce({
+        auth_url: 'https://accounts.google.com/o/oauth2/auth?state=popup1',
+      });
+      await act(async () => {
+        await result.current.connectGmail();
+      });
+      expect(openPopup).toHaveBeenCalledWith(
+        'https://accounts.google.com/o/oauth2/auth?state=popup1'
+      );
+      expect(navigateToUrl).not.toHaveBeenCalled();
+
+      const dispatchOAuthEvent = ({ origin, source, data }) => {
+        const evt = new MessageEvent('message', { origin, data });
+        Object.defineProperty(evt, 'source', { value: source });
+        window.dispatchEvent(evt);
+      };
+
+      // 2. Forged postMessage from untrusted origin MUST be ignored
+      await act(async () => {
+        dispatchOAuthEvent({
+          origin: 'https://evil.example',
+          source: fakePopup,
+          data: { type: 'gmail_connected', success: true },
+        });
+      });
+      expect(apiRequest).toHaveBeenCalledTimes(1);
+
+      // 3. Forged postMessage from wrong window source (even with trusted origin) MUST be ignored while popup is tracked
+      const otherWindow = {};
+      await act(async () => {
+        dispatchOAuthEvent({
+          origin: 'http://localhost:5001',
+          source: otherWindow,
+          data: { type: 'gmail_connected', success: true },
+        });
+      });
+      expect(apiRequest).toHaveBeenCalledTimes(1);
+
+      // 4. Legitimate callback postMessage from http://localhost:5001 and fakePopup refreshes Gmail status & emails
+      apiRequest.mockResolvedValueOnce({ connected: true, email: 'oauth@gmail.com' });
+      await act(async () => {
+        dispatchOAuthEvent({
+          origin: 'http://localhost:5001',
+          source: fakePopup,
+          data: { type: 'gmail_connected', success: true },
+        });
+        await Promise.resolve();
+      });
+      expect(result.current.gmailConnected).toBe(true);
+      expect(result.current.gmailEmail).toBe('oauth@gmail.com');
+      expect(refreshEmails).toHaveBeenCalledTimes(1);
+
+      // 5. OAuth denial (`gmail_oauth_error` / `access_denied`) alerts user and re-checks status
+      apiRequest.mockResolvedValueOnce({
+        auth_url: 'https://accounts.google.com/o/oauth2/auth?state=popup2',
+      });
+      await act(async () => {
+        await result.current.connectGmail();
+      });
+      apiRequest.mockResolvedValueOnce({ connected: false, email: '' });
+      await act(async () => {
+        dispatchOAuthEvent({
+          origin: 'http://localhost:5001',
+          source: fakePopup,
+          data: {
+            type: 'gmail_oauth_error',
+            success: false,
+            code: 'access_denied',
+            error: 'Gmail authorization was cancelled or denied.',
+          },
+        });
+        await Promise.resolve();
+      });
+      expect(window.alert).toHaveBeenCalledWith('Gmail authorization was cancelled or denied.');
+      expect(result.current.gmailConnected).toBe(false);
+
+      // 6. Manual popup closure without postMessage triggers status refresh and stops timer
+      fakePopup.closed = false;
+      apiRequest.mockResolvedValueOnce({
+        auth_url: 'https://accounts.google.com/o/oauth2/auth?state=popup3',
+      });
+      await act(async () => {
+        await result.current.connectGmail();
+      });
+      const callsBeforeClose = apiRequest.mock.calls.length;
+      fakePopup.closed = true;
+      apiRequest.mockResolvedValueOnce({ connected: false, email: '' });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(150);
+      });
+      expect(apiRequest.mock.calls.length).toBe(callsBeforeClose + 1);
+      expect(apiRequest).toHaveBeenLastCalledWith('/gmail/status');
+
+      unmount();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

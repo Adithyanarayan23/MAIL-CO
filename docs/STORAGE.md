@@ -10,27 +10,31 @@ All runtime data lives in the repository working directory (redirected into `tmp
 
 | Path (`backend/config.py`) | Format | Atomic Write? | Lock / Guard | Writer(s) & Reader(s) |
 | :--- | :--- | :---: | :--- | :--- |
-| `campaigns.json` (`CAMPAIGNS_FILE`) | JSON `list[Campaign]` | **Yes** (`_atomic_write_json`) | `STORAGE_LOCK` (`threading.RLock`) | `storage.py:{load_campaigns,save_campaigns}` |
-| `emails.json` (`EMAILS_FILE`) | JSON `{"inbox": [], "sent": [], "drafts": []}` | **Yes** (`_atomic_write_json`) | `STORAGE_LOCK` (`threading.RLock`) | `storage.py:{load_emails,save_emails}` |
+| `campaigns.json` (`CAMPAIGNS_FILE`) | JSON `list[Campaign]` | **Yes** (`atomic_write_text`) | `STORAGE_LOCK` (`threading.RLock`) | `storage.py:{load_campaigns,save_campaigns}` |
+| `emails.json` (`EMAILS_FILE`) | JSON `{"inbox": [], "sent": [], "drafts": []}` | **Yes** (`atomic_write_text`) | `STORAGE_LOCK` (`threading.RLock`) | `storage.py:{load_emails,save_emails}` |
 | `scheduler.lock` (`SCHEDULER_LOCK_FILE`) | 1-byte OS lockfile | OS descriptor lock | `SchedulerFileLock` (`msvcrt` / `fcntl`) | `campaigns/scheduler.py` (`start_campaign_scheduler`) |
 | `resumes/<name>.pdf` (`RESUME_FOLDER`) | Single active PDF | **Yes** (`.upload_<ms>.tmp` + `os.replace`) | `_resolve_safe_resume_path` + `normcase` cleanup | `routes/resume.py`, `resume.py`, `campaigns/sender.py` |
-| `email_template.txt` (`EMAIL_TEMPLATE_FILE`) | Plain-text Jinja2 *(tracked default)* | **No** (`open(..., "w")`) | `_validate_template_source` pre-check | `routes/templates.py`, `templates_engine.py`, `campaigns/sender.py` |
-| `gmail_credentials.json` (`CREDENTIALS_FILE`) | Google OAuth JSON | **No** (`open(..., "w")`) | None *(Phase 1 fix)* | `routes/gmail.py:gmail_callback`, `gmail_service.py:get_gmail_service` |
+| `email_template.txt` (`EMAIL_TEMPLATE_FILE`) | Plain-text UTF-8 Jinja2 *(tracked default)* | **Yes** (`atomic_write_text`) | `TEMPLATE_LOCK` (`10s` timeout) + `_validate_template_source` | `routes/templates.py`, `templates_engine.py`, `campaigns/sender.py` |
+| `gmail_credentials.json` (`CREDENTIALS_FILE`) | Google OAuth JSON (`0o600` on POSIX) | **Yes** (`atomic_write_text`) | `CREDENTIALS_LOCK` (`10s` timeout, disjoint from `STORAGE_LOCK`) | `gmail_service.py:{persist_gmail_credentials,get_gmail_service}`, `routes/gmail.py` |
 | `client_secret.json` (`CLIENT_SECRETS_FILE`) | Google Cloud OAuth client JSON | Read-only | User-supplied | `routes/gmail.py` |
-| `uploads/` (`UPLOAD_FOLDER`) | `.csv`/`.xlsx` & `compose_*` files | `file.save()` | `secure_filename` + `16 MB` cap | `routes/recipients.py`, `routes/compose.py` |
+| `uploads/` (`UPLOAD_FOLDER`) | `.csv`/`.xlsx` & `compose_*` files | `O_EXCL` (`compose_*`) / `file.save()` | `email_security.py` (`compose_*`) + `16 MB` cap | `routes/recipients.py`, `routes/compose.py` |
 | `drafts/` (`DRAFTS_FOLDER`) | Directory created at boot | — | Currently unused on disk (drafts stored in `emails.json['drafts']`) | `backend/__init__.py:37-38` |
 
 ---
 
-## 2. Crash-Safe JSON Persistence & `STORAGE_LOCK` (`backend/storage.py`)
+## 2. Shared Atomic Persistence, Startup Temp Cleanup & Lock Hierarchy (`backend/storage.py`)
 
-1. **Reentrant In-Process Lock (`STORAGE_LOCK = threading.RLock()`, `storage.py:18`)**:
-   - Protects every `load_campaigns()`, `save_campaigns()`, `load_emails()`, and `save_emails()` call (`storage.py:55-82`).
-   - Uses `RLock` so compound transactional blocks (`with STORAGE_LOCK:` in `routes/campaigns.py`, `routes/emails.py`, `routes/compose.py`, `campaigns/sender.py`, and `campaigns/scheduler.py`) can safely call `load_*()` and `save_*()` without deadlocking.
-   - **Strict Non-Blocking Rule**: `STORAGE_LOCK` is **never** held across `send_email_smtp()`, `time.sleep()`, or Gmail REST API calls (`sync_emails`, `toggle_star_email`, `toggle_read_email`).
-2. **Atomic File Replacement (`_atomic_write_json`, `storage.py:21-53`)**:
-   - Creates a sibling temporary file (`tempfile.mkstemp(prefix=".<name>.", suffix=".tmp", dir=parent_dir)`) on the **same filesystem volume** as the target path.
-   - Writes formatted JSON, flushes Python buffers (`tmp_file.flush()`), forces disk sync (`os.fsync(tmp_file.fileno())`), and atomically swaps via `os.replace(temp_path, target_path)` (cleaning up `temp_path` on exception).
+1. **Single Shared Atomic Writer (`atomic_write_bytes` / `atomic_write_text`, `storage.py:83-172`)**:
+   - Reused across `campaigns.json`, `emails.json` (`_atomic_write_json`), `gmail_credentials.json` (`persist_gmail_credentials` / `get_gmail_service`), and `email_template.txt` (`save_template`).
+   - Creates a sibling temporary file named `.mailco-tmp-<basename>.<random>.tmp` (gitignored) in the **same parent directory** as the destination file, registers its normalized path in `_ACTIVE_TEMP_PATHS`, applies `0o600` on POSIX when `restrictive_permissions=True`, writes raw bytes (`wb` — no OS `\r\n` newline translation), calls `flush()` + `os.fsync()`, and atomically swaps via `os.replace()` (with bounded 5-attempt Windows `PermissionError` retry and POSIX parent-directory `fsync`).
+   - Always removes unswapped temporary files in `finally` (including on `OSError` and `KeyboardInterrupt`), preserving the previous valid file untouched.
+2. **Restricted Startup Temp Sweep (`cleanup_stale_temp_files`, `storage.py:192-276`, wired in `app.py`)**:
+   - Runs once at server startup in the active worker process (`_should_run_startup_maintenance` in `app.py` skips the Werkzeug reloader watcher and `config.TESTING`).
+   - Non-recursively scans only the immediate parent directories of managed files (`CAMPAIGNS_FILE`, `EMAILS_FILE`, `CREDENTIALS_FILE`, `EMAIL_TEMPLATE_FILE`), removing **only** regular files matching `.mailco-tmp-*.tmp` or legacy `.<campaigns.json|emails.json>.*.tmp` that are older than `STALE_TEMP_MIN_AGE_SECONDS` (`600s` / 10 minutes) and absent from `_ACTIVE_TEMP_PATHS`. Never touches `.env`, `*.json` data files, `uploads/`, `resumes/`, `drafts/`, `backups/`, or unrelated `.tmp` files.
+3. **Disjoint Bidirectional In-Process Lock Hierarchy**:
+   - `STORAGE_LOCK` (`_StorageReentrantLock` wrapping `threading.RLock`, `storage.py:24-61`): Protects `campaigns.json` and `emails.json` read-modify-write blocks; never held across SMTP sends, `time.sleep()`, or Gmail network calls. Rejects acquisition (`RuntimeError`) if the current thread already holds `CREDENTIALS_LOCK`.
+   - `CREDENTIALS_LOCK` (`threading.Lock`, `gmail_service.py:56`): Serializes OAuth callback persistence, double-checked token refreshes, and implicit `AuthorizedHttp` transport refreshes (`10s` lock timeout, `10s` monotonic total refresh deadline). `acquire_credentials_lock()` fails fast with `LockOrderingError` if `STORAGE_LOCK` is held, enforcing bidirectional disjointness without circular imports.
+   - `TEMPLATE_LOCK` (`threading.Lock`, `routes/templates.py:17`): Serializes `POST /api/template` writes (`10s` timeout -> `503`) independently of `STORAGE_LOCK` and `CREDENTIALS_LOCK`.
 
 ---
 
@@ -47,11 +51,11 @@ All runtime data lives in the repository working directory (redirected into `tmp
 
 ---
 
-## 4. Current Storage Limitations (Addressed in Phases 1 & 2)
+## 4. Current Storage Limitations (Addressed in Phase 1 Step 1.3 & Phase 2)
 
-1. **Non-atomic writes on `gmail_credentials.json` and `email_template.txt`**: Fixed in **Phase 1** ([docs/SECURITY.md](./SECURITY.md)) using locked sibling temp-file + `os.fsync` + `os.replace` (with `0o600` permissions on credential files).
-2. **Orphaned temporary files in `uploads/`**: `upload_recipients` writes persistent `uploads/<filename>` files; fixed in **Phase 1** by parsing via temporary files deleted in `finally`.
-3. **Single-process memory lock & full-file rewrites**: `STORAGE_LOCK` is in-process only, `campaigns.json` and `emails.json` cannot commit in a single cross-file ACID transaction, and each recipient state change rewrites the full JSON array.
+1. **Windows NTFS ACLs & `Downloads/` Workspace Location**: While POSIX credential writes enforce `0o600`, Python's `os.chmod` on Windows does not set NTFS DACLs (relying instead on user-profile folder ACLs), and keeping `gmail_credentials.json`, `client_secret.json`, and `.env` inside `Downloads/` (or a cloud-synced directory) risks unintended cloud backup/indexing until relocated to `%LOCALAPPDATA%\MAIL-CO` (see [docs/SECURITY.md §3](./SECURITY.md#3-windows-file-permission-location--multi-process-security-caveats)).
+2. **Orphaned temporary files in `uploads/`**: `upload_recipients` writes persistent `uploads/<filename>` files; fixed in **Phase 1, Step 1.3** by parsing via temporary files deleted in `finally`.
+3. **Single-process memory locks & full-file JSON rewrites**: `STORAGE_LOCK`, `CREDENTIALS_LOCK`, `TEMPLATE_LOCK`, and `_ACTIVE_TEMP_PATHS` coordinate threads within **one backend OS process only** (never claim cross-process safety). Phase 2 SQLite WAL resolves campaign and mailbox persistence/locking, whereas `gmail_credentials.json` file locking, `email_template.txt` writes, and `_OAUTH_PENDING_STATES` remain bound to the single-process deployment model unless explicitly migrated later.
 
 ---
 
