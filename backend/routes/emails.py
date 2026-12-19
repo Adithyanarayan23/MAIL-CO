@@ -8,7 +8,16 @@ from typing import Any
 from flask import Blueprint, jsonify, request
 from googleapiclient.errors import HttpError
 
+from backend import config
 from backend.gmail_service import get_gmail_service
+from backend.payload_validation import (
+    PayloadValidationError,
+    bounded_bool,
+    bounded_string,
+    enforce_no_unexpected_body,
+    payload_error_response,
+    require_json_object,
+)
 from backend.storage import STORAGE_LOCK, load_emails, save_emails
 from backend.templates_engine import extract_template_subject_pattern
 
@@ -25,6 +34,11 @@ def sync_emails():
         performing all Gmail API calls before acquiring STORAGE_LOCK keeps local email/campaign
         endpoints responsive and prevents concurrent star/read toggles from being overwritten.
     """
+    try:
+        enforce_no_unexpected_body(request)
+    except PayloadValidationError as exc:
+        return payload_error_response(exc)
+
     service = get_gmail_service()
     if not service:
         return jsonify({"error": "Gmail not connected"}), 401
@@ -223,6 +237,17 @@ def get_emails():
 @bp.route("/api/emails/<email_id>/star", methods=["POST"])
 def toggle_star_email(email_id: str):
     """Toggle an email's starred flag in emails.json and best-effort sync Gmail's STARRED label."""
+    try:
+        enforce_no_unexpected_body(request)
+        bounded_string(
+            email_id,
+            field_name="email_id",
+            max_chars=int(config.MAX_PATH_ID_CHARS),
+            allow_empty=False,
+        )
+    except PayloadValidationError as exc:
+        return payload_error_response(exc)
+
     with STORAGE_LOCK:
         emails_data = load_emails()
 
@@ -268,7 +293,24 @@ def toggle_read_email(email_id: str):
     """Explicitly set (via JSON {'read': bool}) or toggle an email's read state and sync
     Gmail's UNREAD label.
     """
-    payload = request.get_json(silent=True) or {}
+    try:
+        bounded_string(
+            email_id,
+            field_name="email_id",
+            max_chars=int(config.MAX_PATH_ID_CHARS),
+            allow_empty=False,
+        )
+        payload = require_json_object(
+            request,
+            max_bytes=int(config.MAX_SMALL_JSON_BYTES),
+            allow_empty_body=True,
+            allowed_keys={"read"},
+        )
+        explicit_read: bool | None = None
+        if "read" in payload:
+            explicit_read = bounded_bool(payload.get("read"), field_name="read")
+    except PayloadValidationError as exc:
+        return payload_error_response(exc)
 
     with STORAGE_LOCK:
         emails_data = load_emails()
@@ -285,8 +327,8 @@ def toggle_read_email(email_id: str):
         if not matched_emails:
             return jsonify({"error": "Email not found"}), 404
 
-        if isinstance(payload.get("read"), bool):
-            new_read = payload["read"]
+        if explicit_read is not None:
+            new_read = explicit_read
         else:
             new_read = not bool(matched_emails[0].get("read", False))
 
@@ -325,6 +367,17 @@ def delete_draft(draft_id: str):
     """Remove a draft email record matching draft_id from emails.json['drafts'] under
     STORAGE_LOCK.
     """
+    try:
+        enforce_no_unexpected_body(request)
+        bounded_string(
+            draft_id,
+            field_name="draft_id",
+            max_chars=int(config.MAX_PATH_ID_CHARS),
+            allow_empty=False,
+        )
+    except PayloadValidationError as exc:
+        return payload_error_response(exc)
+
     with STORAGE_LOCK:
         emails_data = load_emails()
         drafts = emails_data.get("drafts", [])

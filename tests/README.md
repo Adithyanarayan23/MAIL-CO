@@ -2,7 +2,7 @@
 
 ## 1. Purpose
 
-`tests/` houses both the **backend `pytest` verification suite** (`tests/*.py` — 89 tests) and the **frontend Node/Vitest test suites** ([tests/frontend/](./frontend/README.md) — 4 `.mjs` suites + 32 mounted `jsdom` tests). Every test runs completely offline against isolated temporary files and mocked SMTP/Gmail transports—never touching live `.env` credentials, `campaigns.json`, `emails.json`, `resumes/`, or external mail servers.
+`tests/` houses both the **backend `pytest` verification suite** (`tests/*.py` — 105 tests) and the **frontend Node/Vitest test suites** ([tests/frontend/](./frontend/README.md) — 4 `.mjs` suites + 33 mounted `jsdom` tests). Every test runs completely offline against isolated temporary files and mocked SMTP/Gmail transports—never touching live `.env` credentials, `campaigns.json`, `emails.json`, `resumes/`, or external mail servers.
 
 - **Frontend Testing Guide**: [tests/frontend/README.md](./frontend/README.md)
 - **Backend Architecture Reference**: [docs/BACKEND_ARCHITECTURE.md](../docs/BACKEND_ARCHITECTURE.md)
@@ -16,6 +16,7 @@
 | `test_phase_a_security.py` | `19` | DNS-rebinding `Host` rejection (`403`), `/api/session` `Origin`/`Referer` + `Cache-Control: no-store`, CSRF token enforcement on `POST`, CORS `OPTIONS` preflight bypass, scheduler AST direct-call check, Jinja2 syntax line reporting & `__subclasses__()` sandbox escape rejection, CR/LF header rejection on recipients and `send_email_smtp`, `.xls` upload rejection, minimal `gmail.modify` OAuth scope, one-time PKCE `code_verifier` state restoration & TTL expiry, and AST ban on `print()` and bare `except:`. |
 | `test_phase1_step1_1_email_security.py` | `41` | Step 1.1 outbound email security: CR/LF/NUL/multi-address header injection across manual compose, legacy compose, manual campaign, and scheduled campaign sends; single-AST Jinja2 `{% set %}` Subject/body boundary rendering; Unicode names with commas, subjects, multiline bodies & RFC 2231 attachment filenames; disallowed extensions, oversized files, missing attachments, out-of-folder traversal, symlink escapes, post-open TOCTOU swaps & Windows device stems; rejected campaign recipient stats & retry idempotency; and SMTP error redaction. |
 | `test_phase1_step1_2_oauth_atomic_security.py` | `24` | Step 1.2 credential, OAuth & atomic persistence security: `atomic_write_bytes`/`atomic_write_text` UTF-8 & POSIX `0o600` behavior, pre- vs. post-replace failure semantics & Windows `PermissionError` retry, restricted `cleanup_stale_temp_files()` sweep safety, 8-thread barrier single-flight credential refresh, callback-vs-refresh race protection, implicit `AuthorizedHttp` transport refresh locking, bidirectional `STORAGE_LOCK`/`CREDENTIALS_LOCK` ordering & monotonic total refresh deadlines, invalid/expired/reused OAuth states (`secrets.compare_digest`), atomic 48-thread `32`-state capacity (`429` without eviction), `/api/gmail/auth` `Origin`/`Referer` checks & fixed `redirect_uri`, unapproved `FRONTEND_URL` fallback, `access_denied` (JSON & browser HTML `postMessage`) & trustworthy token-response scope verification, PKCE round-trip, sentinel secret redaction across emitted handler streams, descendant Google/OAuth loggers, percent-encoded Werkzeug access logs & HTTP responses, and atomic template saves. |
+| `test_phase1_step1_3_upload_payload_security.py` | `16` | Step 1.3 upload security & payload validation: exact `5 MB`/`5 MB+1B` & chunked/headerless recipient upload bounds (`413`), `5,000`/`5,001` non-blank rows, `2,000`/`2,001` campaign recipients, `65,536`/`65,537` UTF-8 multibyte template bytes, XLSX zip/ratio/member bombs, fake `<dimension>` streaming, `.csv`<->`.xlsx` mismatches, NUL CSV & `.xls` rejection, Unicode BOM & formula cells, golden-file pandas parity, zero `uploads/` disk writes, sentinel recipient/filename log redaction, JSON type confusion (`415`, `NaN`/`Infinity`, non-object roots, deep nesting, bool-as-int, `365d` schedule horizon), hostile Jinja2 output amplification caps, and pre-lock byte-identical storage preservation. |
 | `test_campaign_smoke.py` | `4` | End-to-end mocked-SMTP draft `Send Now` (`status='completed'`, `stats.sent == 3`, `emails.json['sent']` populated), scheduled campaign creation & immediate cancellation, `run_scheduler_tick_once()` claiming & delivering a due scheduled campaign, and `DELETE /api/campaigns/<id>`. |
 | `test_route_map.py` | `1` | Pins all 28 `(rule, methods)` entries on `app.url_map` so refactors never accidentally drop or alter routes. |
 
@@ -24,10 +25,10 @@
 Run from the repository root (`MAIL-CO/`):
 
 ```bash
-# Backend pytest suite (89 tests)
+# Backend pytest suite (105 tests)
 python -B -m pytest tests -q -p no:cacheprovider
 
-# Frontend mounted Vitest suites (28 hook tests + 4 coordinator integration tests)
+# Frontend mounted Vitest suites (28 hook tests + 5 coordinator integration tests)
 npm run test:hooks
 npm run test:app
 

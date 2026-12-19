@@ -1,6 +1,6 @@
 # MAIL-CO Engineering Roadmap (`docs/ROADMAP.md`)
 
-> **Current Milestone**: **Phase 1 In Progress — Steps 1.1 & 1.2 Complete** (Phase 0 complete; Step 1.1 Email Header, Template & Attachment Security and Step 1.2 Credential, OAuth & Atomic Persistence Security completed).
+> **Current Milestone**: **Phase 1 In Progress — Steps 1.1, 1.2 & 1.3 Complete** (Phase 0 complete; Step 1.1 Email Header, Template & Attachment Security, Step 1.2 Credential, OAuth & Atomic Persistence Security, and Step 1.3 Upload Security, Payload Validation & API Hardening completed).
 
 ---
 
@@ -51,16 +51,13 @@ flowchart LR
 - **Verified Tests ([tests/test_phase1_step1_2_oauth_atomic_security.py](../tests/test_phase1_step1_2_oauth_atomic_security.py))**:
   - Covered atomic bytes/UTF-8 writes, POSIX `0o600` enforcement, failed/interrupted swap preservation, Windows `PermissionError` retry, restricted stale-temp sweep safety, 8-thread barrier single-flight credential refresh, callback-vs-refresh race safety, lock-ordering & timeout protection, invalid/expired/reused OAuth states, `32`-slot capacity (`429` without eviction), `/api/gmail/auth` `Origin` checks, unapproved `FRONTEND_URL` fallback, `access_denied` & scope mismatch rejection, PKCE round-trip, sentinel secret redaction across app/Werkzeug logs & HTTP responses, and atomic template saves.
 
-### Step 1.3 — Ephemeral Upload Parsing, Input Bounds, Rate Limits & Error Redaction (`P1-04`, `P1-05`, `P1-08`, `P1-09`, `P1-10`, `P1-11`)
-- **Implementation**:
-  - Parse CSV/XLSX uploads in `backend/routes/recipients.py` from a unique temp file deleted in `finally` (leaving zero spreadsheets in `uploads/`), enforcing `<= 5 MB` and `<= 5,000` rows.
-  - Enforce payload bounds (`template <= 64 KB`, `campaign.name <= 200` chars, `recipients <= 2,000`, compose `subject <= 500` chars, `body <= 100 KB`).
-  - Add sliding-window local rate limits on `/api/email/send`, `/api/compose/send`, `/api/emails/sync`, and `/api/gmail/auth`.
-  - Replace raw `str(e)` and `os.path.abspath('.')` in HTTP `400`/`500` responses with safe messages + server-side redacted logging, and attach `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` (plus callback `Content-Security-Policy`) headers.
-- **Tests (`tests/test_phase1_security.py`)**:
-  - After `POST /api/recipients/upload` (success or error), `uploads/` contains zero leftover `.csv`/`.xlsx` files; oversized row counts/templates/campaign names return `400`/`413`.
-  - Simulated internal `OSError("/secret/local/path")` in route handlers logs server-side without leaking `/secret/local/path` or `APP_PASSWORD` in JSON responses.
-  - Security headers appear on `/api/*` responses, and burst calls beyond the rate limit return `429 Too Many Requests`.
+### Step 1.3 — Upload Security, Payload Validation & API Hardening (`P1-04`, `P1-05`, `P1-07`, `P1-08`) — **COMPLETED**
+- **Implemented**:
+  - Ephemeral, 100% in-memory (`io.BytesIO`) `.csv` and `.xlsx` recipient upload processing in [backend/recipients.py](../backend/recipients.py) and [backend/routes/recipients.py](../backend/routes/recipients.py) (zero files written to `uploads/` or OS temp dirs; legacy `.xls` excluded; `5 MB` stream-bounded file cap returning `413` even without `Content-Length`; binary/OOXML content-signature matching; XLSX ZIP member `<= 64`, uncompressed `<= 25 MB`, and compression-ratio `<= 100:1` guards; `WorkSheetParser` XML streaming ignoring fake `<dimension>` attributes; `<= 5,000` non-blank data rows, `<= 64` columns, `<= 2,000`-char cells; additive row breakdown counts and `> 2,000` campaign-limit guidance; client-side UX pre-checks in [frontend/pages/CampaignCreationPage.jsx](../frontend/pages/CampaignCreationPage.jsx)).
+  - Centralized stdlib-only payload validation in [backend/payload_validation.py](../backend/payload_validation.py) (`read_bounded_request_bytes`, `parse_bounded_multipart`, `require_json_object`, `bounded_string`, `bounded_int`, `bounded_bool`, `bounded_list`, `bounded_enum`) wired across all state-changing endpoints before `STORAGE_LOCK` acquisition (`413` size, `415` media type, `400` `NaN`/`Infinity`/non-object/deep-nesting/bool-as-int/unknown-key/field-bound errors, plus `365`-day schedule horizon).
+  - Jinja2 template source (`64 KB` / `65,536` UTF-8 bytes) and rendered-output (`100 KB` UTF-8 bytes per recipient + `range <= 1,000` + `*`/`+`/`**` amplification guards) limits in [backend/templates_engine.py](../backend/templates_engine.py) and [backend/email_security.py](../backend/email_security.py).
+- **Verified Tests ([tests/test_phase1_step1_3_upload_payload_security.py](../tests/test_phase1_step1_3_upload_payload_security.py) & [tests/frontend/app_integration.test.jsx](../tests/frontend/app_integration.test.jsx))**:
+  - Covered exact `5 MB` / `5 MB + 1B`, chunked/headerless `> 5 MB`, `5,000` / `5,001` rows, `2,000` / `2,001` campaign recipients, `65,536` / `65,537` UTF-8 multibyte template bytes, XLSX zip/ratio/member bombs, fake `<dimension>`, `.csv`<->`.xlsx` mismatches, NUL CSV, `.xls` rejection, Unicode BOM, formula cells, golden-file parity, zero `uploads/` writes, sentinel log/error redaction, JSON type confusion, hostile template amplification, pre-lock byte-identical storage preservation, and frontend upload UX pre-checks.
 
 ### Step 1.4 — Frontend High-Priority Lifecycle & Lock Parity
 - **Implementation**:

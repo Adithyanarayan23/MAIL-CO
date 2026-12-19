@@ -8,6 +8,13 @@ from flask import Blueprint, jsonify, request
 
 from backend import config
 from backend.helpers import _format_file_size
+from backend.payload_validation import (
+    PayloadValidationError,
+    bounded_string,
+    enforce_no_unexpected_body,
+    parse_bounded_multipart,
+    payload_error_response,
+)
 from backend.resume import _get_active_resume_path, _list_resume_files, _resolve_safe_resume_path
 
 bp = Blueprint("resume", __name__)
@@ -21,10 +28,24 @@ def upload_resume():
         Windows NTFS is case-insensitive; re-uploading 'resume.pdf' over 'RESUME.PDF' writes
         to the same underlying file, so os.path.normcase() prevents deleting the just-saved file.
     """
-    if "file" not in request.files:
+    try:
+        form, files = parse_bounded_multipart(
+            request,
+            max_request_bytes=int(config.MAX_RESUME_UPLOAD_REQUEST_BYTES),
+            max_part_bytes=None,
+            max_parts=4,
+            in_memory_only=True,
+            payload_label="Resume PDF upload",
+        )
+    except PayloadValidationError as exc:
+        return payload_error_response(exc)
+
+    if "file" in form:
+        return jsonify({"error": "Invalid file upload payload"}), 400
+    if "file" not in files:
         return jsonify({"error": "No file provided"}), 400
 
-    file = request.files["file"]
+    file = files["file"]
     if not file or not file.filename or file.filename.strip() == "":
         return jsonify({"error": "No file selected"}), 400
 
@@ -116,6 +137,17 @@ def get_resume():
 @bp.route("/api/resume/<filename>", methods=["DELETE"])
 def delete_resume(filename: str):
     """Delete the specified PDF resume and purge any remaining orphaned PDFs in RESUME_FOLDER."""
+    try:
+        enforce_no_unexpected_body(request)
+        bounded_string(
+            filename,
+            field_name="Resume filename",
+            max_chars=180,
+            allow_empty=False,
+        )
+    except PayloadValidationError as exc:
+        return payload_error_response(exc)
+
     target_path = _resolve_safe_resume_path(filename)
     if not target_path:
         return jsonify({"error": "Invalid filename"}), 400

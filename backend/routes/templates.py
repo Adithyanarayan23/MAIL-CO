@@ -7,6 +7,12 @@ import threading
 from flask import Blueprint, jsonify, request
 
 from backend import config
+from backend.payload_validation import (
+    PayloadValidationError,
+    bounded_string,
+    payload_error_response,
+    require_json_object,
+)
 from backend.storage import atomic_write_text
 from backend.templates_engine import _validate_template_source
 
@@ -36,11 +42,24 @@ def get_template():
 @bp.route("/api/template", methods=["POST"])
 def save_template():
     """Validate and atomically overwrite EMAIL_TEMPLATE_FILE without corrupting prior content."""
-    data = request.get_json(silent=True)
-    if not isinstance(data, dict):
-        return jsonify({"error": "Invalid JSON request body"}), 400
+    try:
+        data = require_json_object(
+            request,
+            max_bytes=int(config.MAX_TEMPLATE_SAVE_JSON_BYTES),
+            allowed_keys={"content"},
+        )
+        if "content" not in data:
+            return jsonify({"error": "Template content is required."}), 400
+        content = bounded_string(
+            data.get("content"),
+            field_name="Template content",
+            max_bytes=int(config.MAX_TEMPLATE_BYTES),
+            allow_empty=True,
+            multiline=True,
+        )
+    except PayloadValidationError as exc:
+        return payload_error_response(exc)
 
-    content = data.get("content", "")
     validation_error = _validate_template_source(content)
     if validation_error:
         return jsonify({"error": validation_error}), 400

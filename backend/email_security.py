@@ -22,7 +22,11 @@ from typing import Any
 from jinja2 import TemplateSyntaxError
 
 from backend import config
-from backend.templates_engine import _SANDBOXED_JINJA_ENV
+from backend.templates_engine import (
+    TemplateOutputLimitError,
+    _SANDBOXED_JINJA_ENV,
+    render_template_bounded,
+)
 
 
 class EmailValidationError(ValueError):
@@ -249,13 +253,18 @@ def validate_subject_header(
     raw_subject: Any,
     *,
     require_non_empty: bool = True,
-    max_length: int = 500,
+    max_length: int | None = None,
 ) -> str:
     """Validate a Subject header value, rejecting CR/LF/control characters without stripping."""
+    effective_max = int(
+        config.MAX_EMAIL_SUBJECT_CHARS if max_length is None else max_length
+    )
+    # Enforce RFC 5322 hard line-length ceiling (998) even if caller passes a custom max_length.
+    effective_max = min(effective_max, 998)
     return validate_header_text(
         raw_subject,
         field_name="Subject",
-        max_length=max_length,
+        max_length=effective_max,
         allow_empty=not require_non_empty,
     )
 
@@ -327,17 +336,33 @@ def render_validated_campaign_template(
     subject_section = ""
     body = ""
     used_sentinel = False
+    max_rendered_bytes = int(config.MAX_RENDERED_EMAIL_BYTES)
+    sentinel_bytes = len(sentinel.encode("utf-8"))
     try:
         sentinel_tpl = _SANDBOXED_JINJA_ENV.from_string(sentinel_source)
-        rendered_with_sentinel = sentinel_tpl.render(**context)
+        rendered_with_sentinel = render_template_bounded(
+            sentinel_tpl,
+            context,
+            max_utf8_bytes=max_rendered_bytes,
+            extra_allowance_bytes=sentinel_bytes,
+        )
         if rendered_with_sentinel.count(sentinel) == 1:
             subject_section, body = rendered_with_sentinel.split(sentinel, 1)
             used_sentinel = True
     except TemplateSyntaxError:
         used_sentinel = False
+    except TemplateOutputLimitError as exc:
+        raise HeaderValidationError(str(exc)) from exc
 
     if not used_sentinel:
-        rendered = compiled_template.render(**context)
+        try:
+            rendered = render_template_bounded(
+                compiled_template,
+                context,
+                max_utf8_bytes=max_rendered_bytes,
+            )
+        except TemplateOutputLimitError as exc:
+            raise HeaderValidationError(str(exc)) from exc
         if "\n\n" in rendered:
             subject_section, body = rendered.split("\n\n", 1)
         elif "\r\n\r\n" in rendered:
@@ -360,6 +385,19 @@ def render_validated_campaign_template(
     validated_subject = validate_subject_header(subject_candidate, require_non_empty=True)
     if "\x00" in body:
         raise HeaderValidationError("Email body contains disallowed NUL characters")
+    for ch in body:
+        code = ord(ch)
+        if (code < 0x20 and ch not in ("\t", "\n", "\r")) or code == 0x7F:
+            raise HeaderValidationError("Email body contains disallowed control characters")
+    total_out_bytes = len(validated_subject.encode("utf-8")) + len(body.encode("utf-8"))
+    if total_out_bytes > max_rendered_bytes:
+        raise HeaderValidationError(
+            f"Rendered email output exceeds maximum allowed size of {max_rendered_bytes} UTF-8 bytes"
+        )
+    if len(body.encode("utf-8")) > int(config.MAX_EMAIL_BODY_BYTES):
+        raise HeaderValidationError(
+            f"Email body exceeds maximum size of {_format_byte_limit(int(config.MAX_EMAIL_BODY_BYTES))}"
+        )
     return validated_subject, body
 
 
@@ -698,6 +736,15 @@ def build_validated_email_message(
     body_text = "" if body is None else str(body)
     if "\x00" in body_text:
         raise HeaderValidationError("Email body contains disallowed NUL characters")
+    for ch in body_text:
+        code = ord(ch)
+        if (code < 0x20 and ch not in ("\t", "\n", "\r")) or code == 0x7F:
+            raise HeaderValidationError("Email body contains disallowed control characters")
+    max_body_bytes = int(config.MAX_EMAIL_BODY_BYTES)
+    if len(body_text.encode("utf-8")) > max_body_bytes:
+        raise HeaderValidationError(
+            f"Email body exceeds maximum size of {_format_byte_limit(max_body_bytes)}"
+        )
 
     msg = EmailMessage(policy=_SMTP_POLICY)
     msg["From"] = formatted_from

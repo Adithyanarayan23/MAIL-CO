@@ -2,10 +2,11 @@
 
 import copy
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from flask import Blueprint, jsonify, request
 
+from backend import config
 from backend.campaigns.sender import execute_campaign_send
 from backend.campaigns.service import _recompute_campaign_delivery_stats
 from backend.email_security import (
@@ -19,6 +20,16 @@ from backend.helpers import (
     _parse_aware_utc_timestamp,
     _utc_now,
     _validate_timezone_identifier,
+)
+from backend.payload_validation import (
+    PayloadValidationError,
+    bounded_bool,
+    bounded_int,
+    bounded_list,
+    bounded_string,
+    enforce_no_unexpected_body,
+    payload_error_response,
+    require_json_object,
 )
 from backend.recipients import _normalize_recipients_list
 from backend.storage import STORAGE_LOCK, load_campaigns, save_campaigns
@@ -47,9 +58,20 @@ def create_campaign():
     Returns:
         HTTP 201 with created campaign object, or HTTP 400 on validation errors.
     """
-    data = request.get_json(silent=True)
-    if not isinstance(data, dict):
-        data = {}
+    try:
+        data = require_json_object(
+            request,
+            max_bytes=int(config.MAX_CAMPAIGN_CREATE_JSON_BYTES),
+            allowed_keys={
+                "name",
+                "recipients",
+                "attachResume",
+                "scheduledAt",
+                "scheduledTimezone",
+            },
+        )
+    except PayloadValidationError as exc:
+        return payload_error_response(exc)
 
     raw_name = data.get("name")
     if is_blank_without_control_chars(raw_name):
@@ -58,15 +80,28 @@ def create_campaign():
         campaign_name = validate_header_text(
             _clean_cell_value(raw_name) if isinstance(raw_name, str) else raw_name,
             field_name="Campaign name",
-            max_length=200,
+            max_length=int(config.MAX_CAMPAIGN_NAME_CHARS),
             allow_empty=False,
         )
+        attach_resume = bounded_bool(
+            data.get("attachResume"),
+            field_name="attachResume",
+            default=False,
+        )
+        raw_recipients = bounded_list(
+            data.get("recipients", []),
+            field_name="Recipients",
+            min_items=1,
+            max_items=int(config.MAX_CAMPAIGN_RECIPIENTS) * 2,
+        )
+    except PayloadValidationError as exc:
+        return payload_error_response(exc)
     except EmailValidationError as exc:
         return jsonify({"error": str(exc)}), 400
 
     try:
         normalized_recipients = _normalize_recipients_list(
-            data.get("recipients", []),
+            raw_recipients,
             strict_email=True,
         )
     except EmailValidationError as exc:
@@ -74,6 +109,19 @@ def create_campaign():
 
     if not normalized_recipients:
         return jsonify({"error": "At least one valid recipient email is required"}), 400
+    max_campaign_recipients = int(config.MAX_CAMPAIGN_RECIPIENTS)
+    if len(normalized_recipients) > max_campaign_recipients:
+        return (
+            jsonify(
+                {
+                    "error": (
+                        f"Campaign exceeds maximum limit of {max_campaign_recipients} unique "
+                        f"recipients ({len(normalized_recipients)} provided)."
+                    )
+                }
+            ),
+            400,
+        )
 
     has_scheduled_at = "scheduledAt" in data and data.get("scheduledAt") is not None
     raw_scheduled_tz = data.get("scheduledTimezone") if "scheduledTimezone" in data else None
@@ -91,16 +139,32 @@ def create_campaign():
 
     if has_scheduled_at:
         try:
-            scheduled_utc, original_dt = _parse_aware_utc_timestamp(
+            raw_sched_str = bounded_string(
                 data.get("scheduledAt"),
                 field_name="scheduledAt",
+                max_chars=64,
+                allow_empty=False,
             )
+            scheduled_utc, original_dt = _parse_aware_utc_timestamp(
+                raw_sched_str,
+                field_name="scheduledAt",
+            )
+        except PayloadValidationError as exc:
+            return payload_error_response(exc)
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
 
         if raw_scheduled_tz is not None:
             try:
-                resolved_timezone = _validate_timezone_identifier(raw_scheduled_tz)
+                tz_str = bounded_string(
+                    raw_scheduled_tz,
+                    field_name="scheduledTimezone",
+                    max_chars=64,
+                    allow_empty=False,
+                )
+                resolved_timezone = _validate_timezone_identifier(tz_str)
+            except PayloadValidationError as exc:
+                return payload_error_response(exc)
             except ValueError as exc:
                 return jsonify({"error": str(exc)}), 400
         else:
@@ -114,6 +178,19 @@ def create_campaign():
         now_utc = _utc_now()
         if scheduled_utc <= now_utc:
             return jsonify({"error": "Scheduled time must be in the future"}), 400
+        max_horizon_days = int(config.MAX_SCHEDULE_HORIZON_DAYS)
+        if scheduled_utc > now_utc + timedelta(days=max_horizon_days):
+            return (
+                jsonify(
+                    {
+                        "error": (
+                            f"Scheduled time cannot be more than {max_horizon_days} days "
+                            "in the future"
+                        )
+                    }
+                ),
+                400,
+            )
 
         is_scheduled = True
         scheduled_at_utc_iso = _format_utc_iso(scheduled_utc)
@@ -133,7 +210,7 @@ def create_campaign():
             "id": campaign_id,
             "name": campaign_name,
             "recipients": normalized_recipients,
-            "attachResume": bool(data.get("attachResume", False)),
+            "attachResume": attach_resume,
             "status": "scheduled" if is_scheduled else "draft",
             "createdAt": datetime.now().isoformat(),
             "emails": [],
@@ -181,6 +258,12 @@ def get_campaign(campaign_id: int):
 @bp.route("/api/campaigns/<int:campaign_id>", methods=["DELETE"])
 def delete_campaign(campaign_id: int):
     """Delete a campaign by ID unless it is actively sending (returns HTTP 409 if sending)."""
+    try:
+        bounded_int(campaign_id, field_name="campaign_id", min_value=1)
+        enforce_no_unexpected_body(request)
+    except PayloadValidationError as exc:
+        return payload_error_response(exc)
+
     with STORAGE_LOCK:
         campaigns = load_campaigns()
         target = next((c for c in campaigns if c.get("id") == campaign_id), None)
@@ -228,6 +311,12 @@ def send_campaign(campaign_id: int):
     """Trigger immediate synchronous campaign execution via the shared execute_campaign_send
     pipeline.
     """
+    try:
+        bounded_int(campaign_id, field_name="campaign_id", min_value=1)
+        enforce_no_unexpected_body(request)
+    except PayloadValidationError as exc:
+        return payload_error_response(exc)
+
     result, status_code = execute_campaign_send(campaign_id)
     return jsonify(result), status_code
 
@@ -243,6 +332,12 @@ def cancel_campaign(campaign_id: int):
         - HTTP 404 if campaign does not exist.
         - HTTP 409 Conflict if campaign is already 'completed', 'cancelled', 'failed', or 'draft'.
     """
+    try:
+        bounded_int(campaign_id, field_name="campaign_id", min_value=1)
+        enforce_no_unexpected_body(request)
+    except PayloadValidationError as exc:
+        return payload_error_response(exc)
+
     with STORAGE_LOCK:
         campaigns = load_campaigns()
         campaign = next((c for c in campaigns if c.get("id") == campaign_id), None)

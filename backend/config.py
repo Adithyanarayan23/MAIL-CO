@@ -149,6 +149,39 @@ MAX_ATTACHMENT_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB per attachment (shared wit
 MAX_TOTAL_ATTACHMENTS_BYTES = 15 * 1024 * 1024  # 15 MB combined attachments per email
 MAX_ATTACHMENTS_COUNT = 5
 
+# Recipient spreadsheet upload & payload validation limits (Phase 1, Step 1.3)
+MAX_RECIPIENT_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB raw recipient file (.csv / .xlsx)
+MAX_RECIPIENT_UPLOAD_REQUEST_BYTES = 5 * 1024 * 1024 + 64 * 1024  # 5 MB file + 64 KB multipart envelope
+MAX_RECIPIENT_UPLOAD_ROWS = 5_000  # Non-blank data rows (header excluded)
+MAX_SPREADSHEET_COLUMNS = 64
+MAX_SPREADSHEET_CELL_CHARS = 2_000
+MAX_XLSX_ZIP_MEMBERS = 64
+MAX_XLSX_UNCOMPRESSED_BYTES = 25 * 1024 * 1024  # 25 MB total uncompressed archive content
+MAX_XLSX_COMPRESSION_RATIO = 100.0  # Applied to entries > 64 KB uncompressed
+
+MAX_CAMPAIGN_RECIPIENTS = 2_000
+MAX_CAMPAIGN_NAME_CHARS = 120
+MAX_EMAIL_ADDRESS_CHARS = 254
+MAX_RECIPIENT_FIELD_CHARS = 200  # name, company, position, location
+MAX_RECIPIENT_INDUSTRY_CHARS = 100
+MAX_EMAIL_SUBJECT_CHARS = 200  # User-facing cap (RFC 5322 hard line cap remains 998)
+MAX_EMAIL_BODY_BYTES = 100 * 1024  # 100 KB UTF-8 body
+MAX_TEMPLATE_BYTES = 64 * 1024  # 64 KB (65,536 UTF-8 bytes)
+MAX_RENDERED_EMAIL_BYTES = 100 * 1024  # 100 KB UTF-8 rendered Subject + Body per recipient
+MAX_TEMPLATE_RANGE_ITEMS = 1_000
+MAX_SCHEDULE_HORIZON_DAYS = 365
+MAX_PATH_ID_CHARS = 128
+
+# Per-endpoint request body limits
+MAX_CAMPAIGN_CREATE_JSON_BYTES = 8 * 1024 * 1024  # 8 MB (fits 2,000 `\uXXXX`-escaped Unicode recipients)
+MAX_TEMPLATE_SAVE_JSON_BYTES = 512 * 1024  # 512 KB (fits `\uXXXX`-escaped 64 KB UTF-8 template)
+MAX_COMPOSE_SEND_JSON_BYTES = 512 * 1024  # 512 KB (fits `\uXXXX`-escaped 100 KB body + metadata)
+MAX_SMALL_JSON_BYTES = 16 * 1024  # 16 KB (read toggle & empty-body POST/DELETE endpoints)
+MAX_RESUME_UPLOAD_REQUEST_BYTES = 10 * 1024 * 1024 + 64 * 1024  # 10 MB PDF + 64 KB multipart
+MAX_COMPOSE_UPLOAD_REQUEST_BYTES = 10 * 1024 * 1024 + 64 * 1024  # 10 MB attachment + 64 KB multipart
+MAX_JSON_DEPTH = 16
+MAX_JSON_INT_ABS = (1 << 53) - 1
+
 # Gmail API OAuth scopes and credential file paths
 # gmail.modify covers getProfile, messages.list/get and label changes (STARRED/UNREAD).
 # Outbound mail uses SMTP, so gmail.send is not required.

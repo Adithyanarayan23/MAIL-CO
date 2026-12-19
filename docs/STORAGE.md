@@ -17,7 +17,7 @@ All runtime data lives in the repository working directory (redirected into `tmp
 | `email_template.txt` (`EMAIL_TEMPLATE_FILE`) | Plain-text UTF-8 Jinja2 *(tracked default)* | **Yes** (`atomic_write_text`) | `TEMPLATE_LOCK` (`10s` timeout) + `_validate_template_source` | `routes/templates.py`, `templates_engine.py`, `campaigns/sender.py` |
 | `gmail_credentials.json` (`CREDENTIALS_FILE`) | Google OAuth JSON (`0o600` on POSIX) | **Yes** (`atomic_write_text`) | `CREDENTIALS_LOCK` (`10s` timeout, disjoint from `STORAGE_LOCK`) | `gmail_service.py:{persist_gmail_credentials,get_gmail_service}`, `routes/gmail.py` |
 | `client_secret.json` (`CLIENT_SECRETS_FILE`) | Google Cloud OAuth client JSON | Read-only | User-supplied | `routes/gmail.py` |
-| `uploads/` (`UPLOAD_FOLDER`) | `.csv`/`.xlsx` & `compose_*` files | `O_EXCL` (`compose_*`) / `file.save()` | `email_security.py` (`compose_*`) + `16 MB` cap | `routes/recipients.py`, `routes/compose.py` |
+| `uploads/` (`UPLOAD_FOLDER`) | `compose_<12hex>__*` attachments *(recipient CSV/XLSX uploads are now 100% in-memory)* | `O_EXCL` (`compose_*`) | `email_security.py` (`compose_*`, `10 MB`) | `routes/compose.py:upload_compose_attachment` |
 | `drafts/` (`DRAFTS_FOLDER`) | Directory created at boot | — | Currently unused on disk (drafts stored in `emails.json['drafts']`) | `backend/__init__.py:37-38` |
 
 ---
@@ -51,10 +51,14 @@ All runtime data lives in the repository working directory (redirected into `tmp
 
 ---
 
-## 4. Current Storage Limitations (Addressed in Phase 1 Step 1.3 & Phase 2)
+## 4. Current Storage Limitations & Legacy `uploads/` Cleanup
 
 1. **Windows NTFS ACLs & `Downloads/` Workspace Location**: While POSIX credential writes enforce `0o600`, Python's `os.chmod` on Windows does not set NTFS DACLs (relying instead on user-profile folder ACLs), and keeping `gmail_credentials.json`, `client_secret.json`, and `.env` inside `Downloads/` (or a cloud-synced directory) risks unintended cloud backup/indexing until relocated to `%LOCALAPPDATA%\MAIL-CO` (see [docs/SECURITY.md §3](./SECURITY.md#3-windows-file-permission-location--multi-process-security-caveats)).
-2. **Orphaned temporary files in `uploads/`**: `upload_recipients` writes persistent `uploads/<filename>` files; fixed in **Phase 1, Step 1.3** by parsing via temporary files deleted in `finally`.
+2. **Ephemeral Recipient Uploads & Manual Cleanup of Pre-Existing Legacy `uploads/` Files**:
+   - As of **Phase 1, Step 1.3**, `POST /api/recipients/upload` parses `.csv` and `.xlsx` files **completely in memory (`io.BytesIO`)** and never writes recipient spreadsheets to `uploads/` or OS temp files.
+   - MAIL-CO intentionally **never auto-deletes** pre-existing files inside `uploads/` from earlier versions. If you used an older version of MAIL-CO and want to remove leftover `.csv` or `.xlsx` contact lists from `uploads/`, inspect and delete them manually when no legacy `/api/compose/send` request is active:
+     - **PowerShell (Windows)**: `Get-ChildItem .\uploads\ -File` (inspect), then `Remove-Item .\uploads\*.csv, .\uploads\*.xlsx`
+     - **POSIX shell**: `ls -la uploads/` (inspect), then `rm -f uploads/*.csv uploads/*.xlsx`
 3. **Single-process memory locks & full-file JSON rewrites**: `STORAGE_LOCK`, `CREDENTIALS_LOCK`, `TEMPLATE_LOCK`, and `_ACTIVE_TEMP_PATHS` coordinate threads within **one backend OS process only** (never claim cross-process safety). Phase 2 SQLite WAL resolves campaign and mailbox persistence/locking, whereas `gmail_credentials.json` file locking, `email_template.txt` writes, and `_OAUTH_PENDING_STATES` remain bound to the single-process deployment model unless explicitly migrated later.
 
 ---

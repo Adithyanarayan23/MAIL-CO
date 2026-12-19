@@ -51,6 +51,10 @@ import {
  * @param {string} [props.initialScheduledTimezone]
  * @returns {JSX.Element}
  */
+const MAX_RECIPIENT_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MB (server remains authoritative)
+const MAX_CAMPAIGN_RECIPIENTS = 2000;
+const ALLOWED_RECIPIENT_EXTENSIONS = ['.csv', '.xlsx'];
+
 export function CampaignCreationPage({
   onCreateCampaign,
   onCancel,
@@ -118,6 +122,27 @@ export function CampaignCreationPage({
   const handleFileUpload = async (e) => {
     const file = e.target.files[0];
     if (file) {
+      setFormError('');
+      const lowerName = (file.name || '').trim().toLowerCase();
+      if (lowerName.endsWith('.xls')) {
+        setUploadedFile(null);
+        setFormError('Legacy .xls files are not supported. Please save your spreadsheet as .xlsx or .csv.');
+        e.target.value = '';
+        return;
+      }
+      if (!ALLOWED_RECIPIENT_EXTENSIONS.some((ext) => lowerName.endsWith(ext))) {
+        setUploadedFile(null);
+        setFormError('Unsupported file type. Please upload a .csv or .xlsx spreadsheet.');
+        e.target.value = '';
+        return;
+      }
+      if (typeof file.size === 'number' && file.size > MAX_RECIPIENT_UPLOAD_BYTES) {
+        setUploadedFile(null);
+        setFormError('Recipient file exceeds the 5 MB upload limit.');
+        e.target.value = '';
+        return;
+      }
+
       setUploading(true);
       setUploadedFile(file);
       const formData = new FormData();
@@ -137,9 +162,17 @@ export function CampaignCreationPage({
 
         setRecipientRecords(nextRecords);
         setRecipients(mergedText);
-        alert(`Successfully loaded ${data.count} recipients from file`);
+        if (data.warning) {
+          setFormError(data.warning);
+          alert(`Successfully loaded ${data.count} recipients from file.\n\n${data.warning}`);
+        } else {
+          alert(`Successfully loaded ${data.count} recipients from file`);
+        }
       } catch (error) {
         console.error('Error uploading file:', error);
+        setUploadedFile(null);
+        const msg = error.status ? error.message : 'Failed to parse file';
+        setFormError(msg);
         alert(error.status ? `Error: ${error.message}` : 'Failed to parse file');
       } finally {
         setUploading(false);
@@ -175,6 +208,12 @@ export function CampaignCreationPage({
     }
     if (uniqueEmails.length === 0) {
       setFormError('At least one valid recipient email is required.');
+      return;
+    }
+    if (uniqueEmails.length > MAX_CAMPAIGN_RECIPIENTS) {
+      setFormError(
+        `A campaign can contain at most ${MAX_CAMPAIGN_RECIPIENTS} unique recipients (${uniqueEmails.length} currently entered).`
+      );
       return;
     }
 

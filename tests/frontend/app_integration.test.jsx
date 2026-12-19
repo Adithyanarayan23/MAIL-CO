@@ -367,4 +367,68 @@ describe('MailCo Application Coordinator (frontend/App.jsx)', () => {
     });
     expect(countCampaignGets()).toBe(beforeUnmount);
   });
+
+  it('enforces client-side recipient upload UX pre-checks (.xls, > 5 MB) and surfaces server 413/400 and > 2,000 recipient warnings', async () => {
+    render(
+      <React.StrictMode>
+        <MailCo />
+      </React.StrictMode>
+    );
+
+    await screen.findByText('Re: SWE Intern Outreach');
+    fireEvent.click(screen.getByText('Campaigns'));
+    fireEvent.click(await screen.findByText('New Campaign'));
+    await screen.findByText('Create New Campaign');
+
+    const fileInput = document.querySelector('input[type="file"][accept=".xlsx,.csv"]');
+    expect(fileInput).toBeTruthy();
+
+    const uploadCallsBefore = apiRequest.mock.calls.filter(
+      ([ep]) => ep === '/recipients/upload'
+    ).length;
+
+    // 1. Legacy .xls rejected client-side without calling backend
+    const xlsFile = new File(['binary'], 'legacy.xls', { type: 'application/vnd.ms-excel' });
+    fireEvent.change(fileInput, { target: { files: [xlsFile] } });
+    expect(await screen.findByText(/Legacy \.xls files are not supported/i)).toBeTruthy();
+
+    // 2. > 5 MB file rejected client-side without calling backend
+    const bigFile = new File(['email\na@b.com'], 'huge.csv', { type: 'text/csv' });
+    Object.defineProperty(bigFile, 'size', { value: 5 * 1024 * 1024 + 1 });
+    fireEvent.change(fileInput, { target: { files: [bigFile] } });
+    expect(await screen.findByText(/exceeds the 5 MB upload limit/i)).toBeTruthy();
+    expect(
+      apiRequest.mock.calls.filter(([ep]) => ep === '/recipients/upload').length
+    ).toBe(uploadCallsBefore);
+
+    // 3. Server 413 error message surfaced cleanly in form banner
+    installDefaultApiRouter({
+      'POST /recipients/upload': async () => {
+        const err = new Error('Recipient upload exceeds maximum allowed file size of 5 MB.');
+        err.status = 413;
+        throw err;
+      },
+    });
+    const okCsv = new File(['email\na@b.com'], 'contacts.csv', { type: 'text/csv' });
+    fireEvent.change(fileInput, { target: { files: [okCsv] } });
+    expect(
+      await screen.findByText('Recipient upload exceeds maximum allowed file size of 5 MB.')
+    ).toBeTruthy();
+
+    // 4. Server > 2,000 valid recipients warning surfaced in form banner
+    installDefaultApiRouter({
+      'POST /recipients/upload': async () => ({
+        success: true,
+        recipients: [{ email: 'a@b.com', name: 'Alice', company: 'Acme' }],
+        count: 2500,
+        exceedsCampaignLimit: true,
+        warning:
+          'Parsed 2500 data rows. Note: a campaign can contain at most 2000 recipients.',
+      }),
+    });
+    fireEvent.change(fileInput, { target: { files: [okCsv] } });
+    expect(
+      await screen.findByText(/a campaign can contain at most 2000 recipients/i)
+    ).toBeTruthy();
+  });
 });
