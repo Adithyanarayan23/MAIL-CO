@@ -33,6 +33,7 @@ def _validate_timezone_identifier(tz_name: Any) -> str:
 
     Blocks leading slashes, backslashes, and '..' segments because ZoneInfo on some
     platforms resolves relative file paths against system TZDIR directories.
+    Never echoes caller-supplied `tz_name` in error messages.
     """
     if not isinstance(tz_name, str):
         raise ValueError("scheduledTimezone must be a valid timezone string")
@@ -44,13 +45,13 @@ def _validate_timezone_identifier(tz_name: Any) -> str:
         or ".." in cleaned
         or "\\" in cleaned
     ):
-        raise ValueError(f"Invalid timezone identifier: {tz_name}")
+        raise ValueError("Invalid timezone identifier")
     if cleaned.upper() == "UTC":
         return "UTC"
     try:
         ZoneInfo(cleaned)
     except (ZoneInfoNotFoundError, KeyError, ValueError, OSError):
-        raise ValueError(f"Invalid timezone identifier: {cleaned}")
+        raise ValueError("Invalid timezone identifier")
     return cleaned
 
 
@@ -63,7 +64,8 @@ def _parse_aware_utc_timestamp(
         Tuple of (utc_normalized_datetime, original_offset_aware_datetime).
 
     Raises:
-        ValueError: If raw_value is missing, date-only, malformed, or timezone-naive.
+        ValueError: If raw_value is missing, date-only, malformed, or timezone-naive
+        (without echoing raw_value).
     """
     if not isinstance(raw_value, str):
         raise ValueError(f"{field_name} must be an ISO-8601 timestamp string")
@@ -77,7 +79,7 @@ def _parse_aware_utc_timestamp(
     try:
         parsed_dt = datetime.fromisoformat(iso_candidate)
     except ValueError:
-        raise ValueError(f"Invalid ISO-8601 timestamp for {field_name}: {raw_value}")
+        raise ValueError(f"Invalid ISO-8601 timestamp for {field_name}")
 
     if parsed_dt.tzinfo is None or parsed_dt.utcoffset() is None:
         raise ValueError(

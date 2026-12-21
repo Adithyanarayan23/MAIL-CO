@@ -213,37 +213,89 @@ def parse_bounded_multipart(
     return form, files
 
 
+def _precheck_json_structural_depth(text: str, *, max_depth: int) -> None:
+    """Iteratively reject deeply nested JSON brackets/braces BEFORE invoking C/Python `json.loads`.
+
+    Prevents parser stack/recursion exhaustion on inputs like `'[' * 100000` while accurately
+    ignoring `{`, `}`, `[`, `]` inside JSON string literals and `\\` escape sequences.
+    """
+    depth = 0
+    in_string = False
+    escaped = False
+    hard_cap = max(1, int(max_depth)) + 1
+
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+
+        if ch == '"':
+            in_string = True
+        elif ch in ("{", "["):
+            depth += 1
+            if depth > hard_cap:
+                raise PayloadValidationError(
+                    f"JSON payload exceeds maximum nesting depth of {max_depth}.",
+                    status_code=400,
+                )
+        elif ch in ("}", "]"):
+            if depth > 0:
+                depth -= 1
+
+
+def _build_dict_rejecting_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """`json.loads` `object_pairs_hook` rejecting duplicate object keys to prevent key smuggling."""
+    obj: dict[str, Any] = {}
+    for k, v in pairs:
+        if not isinstance(k, str) or len(k) > 256:
+            raise PayloadValidationError("Invalid JSON object key.", status_code=400)
+        if k in obj:
+            raise PayloadValidationError(
+                "Invalid JSON payload: duplicate object keys are not permitted.",
+                status_code=400,
+            )
+        obj[k] = v
+    return obj
+
+
 def _validate_json_tree(
     node: Any,
     *,
     max_depth: int,
     max_int_abs: int,
-    _depth: int = 0,
 ) -> None:
-    """Recursively enforce nesting depth and integer magnitude limits on decoded JSON values."""
-    if _depth > max_depth:
-        raise PayloadValidationError(
-            f"JSON payload exceeds maximum nesting depth of {max_depth}.",
-            status_code=400,
-        )
-    if isinstance(node, int) and not isinstance(node, bool):
-        if abs(node) > max_int_abs:
+    """Iteratively enforce nesting depth and integer magnitude limits on decoded JSON values."""
+    stack: list[tuple[Any, int]] = [(node, 0)]
+    while stack:
+        current, depth = stack.pop()
+        if depth > max_depth:
             raise PayloadValidationError(
-                "JSON integer value exceeds safe numeric bounds.",
+                f"JSON payload exceeds maximum nesting depth of {max_depth}.",
                 status_code=400,
             )
-        return
-    if isinstance(node, dict):
-        for k, v in node.items():
-            if not isinstance(k, str) or len(k) > 256:
-                raise PayloadValidationError("Invalid JSON object key.", status_code=400)
-            _validate_json_tree(v, max_depth=max_depth, max_int_abs=max_int_abs, _depth=_depth + 1)
-        return
-    if isinstance(node, list):
-        for item in node:
-            _validate_json_tree(
-                item, max_depth=max_depth, max_int_abs=max_int_abs, _depth=_depth + 1
-            )
+        if isinstance(current, int) and not isinstance(current, bool):
+            if abs(current) > max_int_abs:
+                raise PayloadValidationError(
+                    "JSON integer value exceeds safe numeric bounds.",
+                    status_code=400,
+                )
+            continue
+        if isinstance(current, dict):
+            next_depth = depth + 1
+            for k, v in current.items():
+                if not isinstance(k, str) or len(k) > 256:
+                    raise PayloadValidationError("Invalid JSON object key.", status_code=400)
+                stack.append((v, next_depth))
+            continue
+        if isinstance(current, list):
+            next_depth = depth + 1
+            for item in current:
+                stack.append((item, next_depth))
 
 
 def _reject_non_finite_json_constant(token: str) -> Any:
@@ -291,8 +343,15 @@ def require_json_object(
     except UnicodeDecodeError as exc:
         raise PayloadValidationError("Request body must be valid UTF-8 JSON.", 400) from exc
 
+    effective_depth = int(config.MAX_JSON_DEPTH if max_depth is None else max_depth)
+    _precheck_json_structural_depth(text, max_depth=effective_depth)
+
     try:
-        parsed = json.loads(text, parse_constant=_reject_non_finite_json_constant)
+        parsed = json.loads(
+            text,
+            parse_constant=_reject_non_finite_json_constant,
+            object_pairs_hook=_build_dict_rejecting_duplicate_keys,
+        )
     except PayloadValidationError:
         raise
     except (json.JSONDecodeError, RecursionError, ValueError) as exc:
@@ -301,7 +360,6 @@ def require_json_object(
     if not isinstance(parsed, dict):
         raise PayloadValidationError("Invalid JSON request body: expected a JSON object.", 400)
 
-    effective_depth = int(config.MAX_JSON_DEPTH if max_depth is None else max_depth)
     _validate_json_tree(
         parsed,
         max_depth=effective_depth,

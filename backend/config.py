@@ -158,19 +158,29 @@ MAX_SPREADSHEET_CELL_CHARS = 2_000
 MAX_XLSX_ZIP_MEMBERS = 64
 MAX_XLSX_UNCOMPRESSED_BYTES = 25 * 1024 * 1024  # 25 MB total uncompressed archive content
 MAX_XLSX_COMPRESSION_RATIO = 100.0  # Applied to entries > 64 KB uncompressed
+MAX_XLSX_TOTAL_CELLS = 350_000  # Upper bound on `<c` XML tags across worksheets (5,000 x 64 = 320,000)
+MAX_XLSX_SHARED_STRINGS = 50_000  # Upper bound on `<si` shared-string items
 
 MAX_CAMPAIGN_RECIPIENTS = 2_000
 MAX_CAMPAIGN_NAME_CHARS = 120
 MAX_EMAIL_ADDRESS_CHARS = 254
-MAX_RECIPIENT_FIELD_CHARS = 200  # name, company, position, location
-MAX_RECIPIENT_INDUSTRY_CHARS = 100
+MAX_RECIPIENT_FIELD_CHARS = 200  # name, company, position, location (new uploads & campaigns)
+MAX_RECIPIENT_INDUSTRY_CHARS = 100  # industry (new uploads & campaigns)
+MAX_LEGACY_RECIPIENT_FIELD_CHARS = 1_000  # Compatibility cap when sending pre-existing saved campaigns
 MAX_EMAIL_SUBJECT_CHARS = 200  # User-facing cap (RFC 5322 hard line cap remains 998)
 MAX_EMAIL_BODY_BYTES = 100 * 1024  # 100 KB UTF-8 body
 MAX_TEMPLATE_BYTES = 64 * 1024  # 64 KB (65,536 UTF-8 bytes)
 MAX_RENDERED_EMAIL_BYTES = 100 * 1024  # 100 KB UTF-8 rendered Subject + Body per recipient
 MAX_TEMPLATE_RANGE_ITEMS = 1_000
+MAX_TEMPLATE_AST_NODES = 1_500
+MAX_TEMPLATE_LOOP_DEPTH = 3
+MAX_TEMPLATE_FILTER_WIDTH = 4_000
 MAX_SCHEDULE_HORIZON_DAYS = 365
 MAX_PATH_ID_CHARS = 128
+
+# In-process endpoint rate-limiting configuration
+RATE_LIMIT_MAX_KEYS = 4_096
+RATE_LIMIT_DEFAULT_WINDOW_SECONDS = 60.0
 
 # Per-endpoint request body limits
 MAX_CAMPAIGN_CREATE_JSON_BYTES = 8 * 1024 * 1024  # 8 MB (fits 2,000 `\uXXXX`-escaped Unicode recipients)

@@ -285,6 +285,11 @@ def run_scheduler_tick_once(now_utc: datetime | str | None = None) -> dict[str, 
             else:
                 summary["failed"].append(claimed_id)
         except Exception as exc:
+            logger.error(
+                "[Scheduler] Unexpected execution failure for campaign %s (%s)",
+                claimed_id,
+                type(exc).__name__,
+            )
             with STORAGE_LOCK:
                 campaigns = load_campaigns()
                 target = next((c for c in campaigns if c.get("id") == claimed_id), None)
@@ -292,7 +297,7 @@ def run_scheduler_tick_once(now_utc: datetime | str | None = None) -> dict[str, 
                     target["status"] = "failed"
                     target["failedAt"] = _format_utc_iso(_utc_now())
                     target["claimToken"] = None
-                    target["lastError"] = f"Unexpected scheduler execution error: {exc}"
+                    target["lastError"] = "Unexpected scheduler execution error"
                     save_campaigns(campaigns)
             summary["failed"].append(claimed_id)
 
@@ -384,9 +389,8 @@ def start_campaign_scheduler(
                         run_scheduler_tick_once()
                     except Exception as exc:
                         logger.error(
-                            "[Scheduler] Unexpected tick error: %s: %s",
+                            "[Scheduler] Unexpected tick error (%s)",
                             type(exc).__name__,
-                            exc,
                         )
                     stop_event.wait(effective_interval)
             finally:

@@ -54,8 +54,9 @@ All runtime data lives in the repository working directory (redirected into `tmp
 ## 4. Current Storage Limitations & Legacy `uploads/` Cleanup
 
 1. **Windows NTFS ACLs & `Downloads/` Workspace Location**: While POSIX credential writes enforce `0o600`, Python's `os.chmod` on Windows does not set NTFS DACLs (relying instead on user-profile folder ACLs), and keeping `gmail_credentials.json`, `client_secret.json`, and `.env` inside `Downloads/` (or a cloud-synced directory) risks unintended cloud backup/indexing until relocated to `%LOCALAPPDATA%\MAIL-CO` (see [docs/SECURITY.md §3](./SECURITY.md#3-windows-file-permission-location--multi-process-security-caveats)).
-2. **Ephemeral Recipient Uploads & Manual Cleanup of Pre-Existing Legacy `uploads/` Files**:
-   - As of **Phase 1, Step 1.3**, `POST /api/recipients/upload` parses `.csv` and `.xlsx` files **completely in memory (`io.BytesIO`)** and never writes recipient spreadsheets to `uploads/` or OS temp files.
+2. **Ephemeral Recipient Uploads, Legacy `.xls` Policy & Manual Cleanup of Pre-Existing `uploads/` Files**:
+   - As of **Phase 1, Step 1.3**, `POST /api/recipients/upload` parses `.csv` and `.xlsx` files **completely in memory (`_BoundedBytesIO` `stream_factory`)**—bypassing Werkzeug's default 500 KB `SpooledTemporaryFile` disk spooling and writing **zero** files to `uploads/` or OS temp directories.
+   - Legacy binary `.xls` (OLE2) was never genuinely parseable by MAIL-CO's `openpyxl`-backed reader and was removed in Phase A (`6267e0b`); `.xls` remains rejected with `400`, with specific guidance to rename the file to `.xlsx` when an OOXML ZIP workbook was saved with a `.xls` suffix.
    - MAIL-CO intentionally **never auto-deletes** pre-existing files inside `uploads/` from earlier versions. If you used an older version of MAIL-CO and want to remove leftover `.csv` or `.xlsx` contact lists from `uploads/`, inspect and delete them manually when no legacy `/api/compose/send` request is active:
      - **PowerShell (Windows)**: `Get-ChildItem .\uploads\ -File` (inspect), then `Remove-Item .\uploads\*.csv, .\uploads\*.xlsx`
      - **POSIX shell**: `ls -la uploads/` (inspect), then `rm -f uploads/*.csv uploads/*.xlsx`

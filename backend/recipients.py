@@ -14,6 +14,7 @@ from __future__ import annotations
 import csv
 import io
 import os
+import re
 import zipfile
 from dataclasses import dataclass
 from typing import Any
@@ -68,6 +69,7 @@ def _normalize_recipient_entry(
     entry: Any,
     *,
     strict_email: bool = False,
+    enforce_length_limits: bool = True,
 ) -> dict[str, str] | None:
     """Normalize a raw dict row or plain email string into canonical recipient fields.
 
@@ -78,13 +80,19 @@ def _normalize_recipient_entry(
         - Always raises HeaderValidationError if any email or metadata field contains CR/LF,
           NUL, or forbidden control characters (never silently strips line breaks).
         - Enforces per-field maximum lengths (`email <= 254`, `name/company/position/location <= 200`,
-          `industry <= 100`).
+          `industry <= 100`) on new uploads and campaign creation (`enforce_length_limits=True`),
+          while allowing pre-existing persisted campaigns (`enforce_length_limits=False`) up to
+          `config.MAX_LEGACY_RECIPIENT_FIELD_CHARS` so legacy saved campaigns remain sendable.
         - When `strict_email=True`, raises HeaderValidationError on malformed email addresses or
           non-string dict values; when `strict_email=False` (spreadsheet rows), skips rows whose
           email cell is blank or non-email while still failing closed on control-char or length abuse.
     """
-    max_field_len = int(config.MAX_RECIPIENT_FIELD_CHARS)
-    max_industry_len = int(config.MAX_RECIPIENT_INDUSTRY_CHARS)
+    legacy_cap = int(config.MAX_LEGACY_RECIPIENT_FIELD_CHARS)
+    max_field_len = int(config.MAX_RECIPIENT_FIELD_CHARS) if enforce_length_limits else legacy_cap
+    max_industry_len = (
+        int(config.MAX_RECIPIENT_INDUSTRY_CHARS) if enforce_length_limits else legacy_cap
+    )
+    max_cell_len = max(int(config.MAX_SPREADSHEET_CELL_CHARS), max_field_len)
 
     if isinstance(entry, dict):
         if len(entry) > int(config.MAX_SPREADSHEET_COLUMNS):
@@ -118,7 +126,7 @@ def _normalize_recipient_entry(
                     cleaned_v,
                     field_name=f"Recipient field '{norm_k or 'value'}'",
                 )
-                if len(cleaned_v) > int(config.MAX_SPREADSHEET_CELL_CHARS):
+                if len(cleaned_v) > max_cell_len:
                     raise HeaderValidationError(
                         f"Recipient field '{norm_k or 'value'}' exceeds maximum cell length"
                     )
@@ -245,7 +253,10 @@ def _normalize_recipients_list(
     return [by_email[k] for k in ordered_keys]
 
 
-def _classify_recipient_extension(raw_filename: str | None) -> str:
+def _classify_recipient_extension(
+    raw_filename: str | None,
+    payload: bytes | bytearray | None = None,
+) -> str:
     """Validate uploaded filename extension (`.csv` or `.xlsx` ONLY; `.xls` explicitly rejected)."""
     if not isinstance(raw_filename, str) or not raw_filename.strip():
         raise RecipientUploadValidationError("No file selected", 400)
@@ -256,6 +267,14 @@ def _classify_recipient_extension(raw_filename: str | None) -> str:
     _, ext = os.path.splitext(basename)
     ext_lower = ext.lower()
     if ext_lower == ".xls":
+        if isinstance(payload, (bytes, bytearray)) and bytes(payload[:4]).startswith(
+            _ZIP_LOCAL_SIGNATURES
+        ):
+            raise RecipientUploadValidationError(
+                "This file appears to be an Excel .xlsx workbook saved with a .xls extension. "
+                "Please rename it to .xlsx and re-upload.",
+                400,
+            )
         raise RecipientUploadValidationError(
             "Legacy .xls binary spreadsheets are not supported. Please save as .xlsx or .csv.",
             400,
@@ -431,8 +450,19 @@ def _parse_csv_rows_streaming(
     return rows_out, data_row_count, blank_rows_skipped
 
 
+_XML_CELL_TAG_RE = re.compile(rb"<(?:[A-Za-z0-9_]+:)?c(?=[\s/>])")
+_XML_SHARED_STRING_TAG_RE = re.compile(rb"<(?:[A-Za-z0-9_]+:)?si(?=[\s/>])")
+
+
 def _inspect_xlsx_zip_archive(payload: bytes) -> None:
-    """Verify OOXML ZIP container integrity and enforce zip-bomb resource limits BEFORE XML parsing."""
+    """Verify OOXML ZIP container integrity, actual decompressed byte bounds, DTD/entity bans,
+    and XML cell/shared-string bounds BEFORE `openpyxl` / `ElementTree` parses any XML.
+
+    Why streaming decompression is required instead of trusting `ZipInfo.file_size` alone:
+        ZIP central-directory and local-file `uncompressed_size` headers are attacker-controlled
+        32-bit integers that can be forged (or wrapped modulo 2^32) to report tiny sizes while the
+        DEFLATE stream actually expands to tens of megabytes or millions of XML elements.
+    """
     if payload.startswith(_OLE2_LEGACY_XLS_SIGNATURE):
         raise RecipientUploadValidationError(
             "Legacy .xls binary spreadsheet detected. Please save as .xlsx or .csv.",
@@ -447,6 +477,9 @@ def _inspect_xlsx_zip_archive(payload: bytes) -> None:
     max_members = int(config.MAX_XLSX_ZIP_MEMBERS)
     max_uncompressed = int(config.MAX_XLSX_UNCOMPRESSED_BYTES)
     max_ratio = float(config.MAX_XLSX_COMPRESSION_RATIO)
+    max_total_cells = int(config.MAX_XLSX_TOTAL_CELLS)
+    max_shared_strings = int(config.MAX_XLSX_SHARED_STRINGS)
+    chunk_size = 64 * 1024
 
     try:
         with zipfile.ZipFile(io.BytesIO(payload), mode="r") as zf:
@@ -459,7 +492,10 @@ def _inspect_xlsx_zip_archive(payload: bytes) -> None:
                     400,
                 )
 
-            total_uncompressed = 0
+            total_declared_uncompressed = 0
+            total_actual_uncompressed = 0
+            total_cell_tags = 0
+            total_shared_string_tags = 0
             member_names: set[str] = set()
 
             for info in infos:
@@ -471,15 +507,13 @@ def _inspect_xlsx_zip_archive(payload: bytes) -> None:
                 if info.file_size < 0 or info.compress_size < 0:
                     raise RecipientUploadValidationError("Corrupted .xlsx archive headers.", 400)
 
-                total_uncompressed += info.file_size
-                if total_uncompressed > max_uncompressed:
+                total_declared_uncompressed += info.file_size
+                if total_declared_uncompressed > max_uncompressed:
                     raise RecipientUploadValidationError(
                         "Excel workbook uncompressed content exceeds maximum allowed size (25 MB).",
                         400,
                     )
 
-                # Check per-entry compression ratio on non-trivial entries (> 64 KB uncompressed)
-                # to block high-ratio zip/XML bombs before ElementTree opens any stream.
                 if info.file_size > 65_536:
                     comp_bytes = max(1, info.compress_size)
                     if (info.file_size / comp_bytes) > max_ratio:
@@ -487,6 +521,88 @@ def _inspect_xlsx_zip_archive(payload: bytes) -> None:
                             "Excel workbook rejected due to excessive archive compression ratio.",
                             400,
                         )
+
+                is_xml_part = norm_name.lower().endswith((".xml", ".rels"))
+                is_worksheet_xml = "/worksheets/" in f"/{norm_name.lower()}" and is_xml_part
+                is_shared_strings_xml = norm_name.lower().endswith("sharedstrings.xml")
+
+                # Stream actual decompressed bytes without relying on declared `info.file_size`.
+                # Note: `ZipExtFile` enforces `self._left = zinfo.file_size` and raises `BadZipFile`
+                # or truncates when headers are forged unless we also inspect the underlying raw
+                # deflate/stored stream when `info.compress_type == ZIP_DEFLATED`!
+                entry_actual_bytes = 0
+                comp_bytes = max(1, info.compress_size)
+                tail = b""
+
+                with zf.open(info, mode="r") as entry_stream:
+                    # Override ZipExtFile's forged `_left` cap so forged small `file_size` headers
+                    # cannot silently truncate or fail before our actual-decompression limit triggers,
+                    # while keeping our own strict `max_uncompressed + 1` read ceiling!
+                    remaining_cap = (max_uncompressed - total_actual_uncompressed) + 1
+                    if hasattr(entry_stream, "_left") and getattr(entry_stream, "_left", 0) < remaining_cap:
+                        # Disable CRC check when header size was forged so we detect the size mismatch
+                        # or uncompressed-byte overflow deterministically.
+                        entry_stream._expected_crc = None  # type: ignore[attr-defined]
+                        entry_stream._left = remaining_cap  # type: ignore[attr-defined]
+
+                    while True:
+                        chunk = entry_stream.read(chunk_size)
+                        if not chunk:
+                            break
+                        entry_actual_bytes += len(chunk)
+                        total_actual_uncompressed += len(chunk)
+
+                        if total_actual_uncompressed > max_uncompressed:
+                            raise RecipientUploadValidationError(
+                                "Excel workbook uncompressed content exceeds maximum allowed size (25 MB).",
+                                400,
+                            )
+
+                        if entry_actual_bytes > 65_536 and (entry_actual_bytes / comp_bytes) > max_ratio:
+                            raise RecipientUploadValidationError(
+                                "Excel workbook rejected due to excessive archive compression ratio.",
+                                400,
+                            )
+
+                        if is_xml_part:
+                            window = tail + chunk
+                            lower_win = window.lower()
+                            if b"<!doctype" in lower_win or b"<!entity" in lower_win:
+                                raise RecipientUploadValidationError(
+                                    "Excel workbook contains disallowed XML DOCTYPE or ENTITY declarations.",
+                                    400,
+                                )
+                            if is_worksheet_xml:
+                                # Count `<c` tags only inside `chunk` (using 16-byte prefix from `tail`
+                                # for tags split across chunk boundaries without double-counting).
+                                scan_slice = tail[-16:] + chunk
+                                prefix_len = len(tail[-16:])
+                                for m in _XML_CELL_TAG_RE.finditer(scan_slice):
+                                    if m.end() > prefix_len:
+                                        total_cell_tags += 1
+                                if total_cell_tags > max_total_cells:
+                                    raise RecipientUploadValidationError(
+                                        f"Excel workbook exceeds maximum allowed cell count ({max_total_cells} cells).",
+                                        400,
+                                    )
+                            elif is_shared_strings_xml:
+                                scan_slice = tail[-16:] + chunk
+                                prefix_len = len(tail[-16:])
+                                for m in _XML_SHARED_STRING_TAG_RE.finditer(scan_slice):
+                                    if m.end() > prefix_len:
+                                        total_shared_string_tags += 1
+                                if total_shared_string_tags > max_shared_strings:
+                                    raise RecipientUploadValidationError(
+                                        f"Excel workbook exceeds maximum shared string table size ({max_shared_strings} entries).",
+                                        400,
+                                    )
+                            tail = chunk[-32:]
+
+                if not info.is_dir() and entry_actual_bytes != info.file_size:
+                    raise RecipientUploadValidationError(
+                        "Invalid .xlsx archive: forged or mismatched uncompressed entry size.",
+                        400,
+                    )
 
             has_content_types = "[Content_Types].xml" in member_names
             has_workbook = any(
@@ -659,7 +775,7 @@ def parse_recipient_spreadsheet_bytes(
     filename: str | None,
 ) -> ParsedRecipientUpload:
     """Validate and parse an uploaded `.csv` or `.xlsx` payload completely in memory (`BytesIO`)."""
-    ext = _classify_recipient_extension(filename)
+    ext = _classify_recipient_extension(filename, payload)
 
     if not isinstance(payload, (bytes, bytearray)) or len(payload) == 0:
         raise RecipientUploadValidationError("Uploaded file is empty.", 400)

@@ -13,7 +13,10 @@ from urllib.parse import urlsplit
 
 from flask import Blueprint, Flask, jsonify, request
 
+from backend.rate_limit import check_request_rate_limit
+
 bp = Blueprint("security", __name__)
+logger = logging.getLogger(__name__)
 
 
 ALLOWED_ORIGINS = [
@@ -270,13 +273,27 @@ def resolve_trusted_frontend_origin(configured_url: str | None = None) -> str:
     return DEFAULT_TRUSTED_FRONTEND_ORIGIN
 
 
+_SENSITIVE_NO_STORE_PREFIXES = (
+    "/api/session",
+    "/api/gmail",
+    "/api/emails",
+    "/api/drafts",
+)
+_NO_REFERRER_PATHS = frozenset({"/api/session", "/api/gmail/callback"})
+
+
 @bp.before_app_request
 def _enforce_local_api_security():
-    """Validate Host, Origin/Referer and CSRF token on /api/* requests.
+    """Validate Host, Origin/Referer, CSRF token, and endpoint rate limits on /api/* requests.
 
-    - OPTIONS preflights are skipped so Flask-CORS can answer them.
-    - Untrusted Host headers are rejected (DNS rebinding).
-    - State-changing methods require a trusted Origin/Referer and a valid X-MailCo-Token.
+    Ordering guarantee:
+        1. OPTIONS preflights are skipped so Flask-CORS can answer them.
+        2. Untrusted Host headers are rejected (DNS rebinding).
+        3. State-changing methods require a trusted Origin/Referer and valid X-MailCo-Token.
+        4. GET /api/gmail/auth requires a trusted Origin/Referer BEFORE rate limiting so a
+           cross-origin web page cannot burn the local user's OAuth rate-limit budget.
+        5. Endpoint-specific rate limits run AFTER Host/Origin/CSRF checks and BEFORE request
+           body size reads, JSON/multipart parsing, network calls, or storage mutations.
     """
     if not request.path.startswith("/api/"):
         return None
@@ -285,14 +302,46 @@ def _enforce_local_api_security():
     host = (request.host or "").lower()
     if host not in ALLOWED_HOSTS:
         return jsonify({"error": "Untrusted Host header"}), 403
-    if request.method not in _STATE_CHANGING_METHODS:
-        return None
-    if not _request_origin_is_trusted():
-        return jsonify({"error": "Untrusted request origin"}), 403
-    supplied = request.headers.get(CSRF_HEADER_NAME, "")
-    if not supplied or not secrets.compare_digest(supplied, SESSION_CSRF_TOKEN):
-        return jsonify({"error": "Missing or invalid CSRF token"}), 403
-    return None
+    if request.method in _STATE_CHANGING_METHODS:
+        if not _request_origin_is_trusted():
+            return jsonify({"error": "Untrusted request origin"}), 403
+        supplied = request.headers.get(CSRF_HEADER_NAME, "")
+        if not supplied or not secrets.compare_digest(supplied, SESSION_CSRF_TOKEN):
+            return jsonify({"error": "Missing or invalid CSRF token"}), 403
+        return check_request_rate_limit(request)
+
+    if request.path.rstrip("/") == "/api/gmail/auth":
+        if not _request_origin_is_trusted():
+            return jsonify({"error": "Untrusted request origin"}), 403
+
+    return check_request_rate_limit(request)
+
+
+@bp.after_app_request
+def _apply_global_security_headers(response):
+    """Attach centralized HTTP security headers to all Flask responses (including error paths).
+
+    Deliberate omissions (documented compatibility & security constraints):
+        - No `Cross-Origin-Opener-Policy`: breaks `window.opener.postMessage` with the Gmail OAuth popup.
+        - No frontend document-level `Referrer-Policy: no-referrer`: `_request_origin_is_trusted()`
+          uses `Referer` as a fallback when browsers omit `Origin`; `no-referrer` is scoped strictly
+          to `/api/session` and `/api/gmail/callback` responses.
+        - No untested `Content-Security-Policy` that could break inline OAuth callback scripts or Vite HMR.
+    """
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+
+    norm_path = (request.path or "").rstrip("/") or "/"
+    if any(
+        norm_path == prefix or norm_path.startswith(prefix + "/")
+        for prefix in _SENSITIVE_NO_STORE_PREFIXES
+    ):
+        response.headers["Cache-Control"] = "no-store"
+
+    if norm_path in _NO_REFERRER_PATHS:
+        response.headers["Referrer-Policy"] = "no-referrer"
+
+    return response
 
 
 @bp.route("/api/session", methods=["GET"])
@@ -302,10 +351,30 @@ def get_session_token():
         return jsonify({"error": "Untrusted request origin"}), 403
     response = jsonify({"token": SESSION_CSRF_TOKEN})
     response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
     return response
+
+
+@bp.app_errorhandler(404)
+def not_found_error(error):
+    """Return a clean JSON 404 response without echoing requested paths."""
+    return jsonify({"error": "Requested endpoint was not found."}), 404
+
+
+@bp.app_errorhandler(405)
+def method_not_allowed_error(error):
+    """Return a clean JSON 405 response for unsupported HTTP methods."""
+    return jsonify({"error": "HTTP method not allowed for this endpoint."}), 405
 
 
 @bp.app_errorhandler(413)
 def request_entity_too_large(error):
     """Convert Werkzeug 413 RequestEntityTooLarge exceptions into a clean JSON error payload."""
     return jsonify({"error": "File too large. Maximum allowed upload size is 16 MB."}), 413
+
+
+@bp.app_errorhandler(500)
+def internal_server_error(error):
+    """Return a sanitized JSON 500 response without leaking internal exception messages."""
+    logger.error("Unhandled server error (%s)", type(error).__name__)
+    return jsonify({"error": "Internal server error."}), 500

@@ -70,8 +70,10 @@ def isolated_paths(tmp_path, monkeypatch):
     monkeypatch.setattr(backend_config, "TESTING", True)
     app_module.app.config["TESTING"] = True
     sym("clear_pending_oauth_states")()
+    sym("reset_rate_limiter")()
     yield tmp_path
     sym("clear_pending_oauth_states")()
+    sym("reset_rate_limiter")()
 
 
 @pytest.fixture

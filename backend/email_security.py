@@ -25,6 +25,7 @@ from backend import config
 from backend.templates_engine import (
     TemplateOutputLimitError,
     _SANDBOXED_JINJA_ENV,
+    compile_validated_template,
     render_template_bounded,
 )
 
@@ -316,6 +317,8 @@ def render_validated_campaign_template(
     raw_template: str,
     compiled_template: Any,
     context: dict[str, Any],
+    *,
+    max_subject_length: int | None = None,
 ) -> tuple[str, str]:
     """Render a campaign Jinja2 template into (validated_subject, body) safely.
 
@@ -339,7 +342,7 @@ def render_validated_campaign_template(
     max_rendered_bytes = int(config.MAX_RENDERED_EMAIL_BYTES)
     sentinel_bytes = len(sentinel.encode("utf-8"))
     try:
-        sentinel_tpl = _SANDBOXED_JINJA_ENV.from_string(sentinel_source)
+        sentinel_tpl = compile_validated_template(sentinel_source)
         rendered_with_sentinel = render_template_bounded(
             sentinel_tpl,
             context,
@@ -382,7 +385,11 @@ def render_validated_campaign_template(
         subject_section = "\n".join(lines)
 
     subject_candidate = _strip_subject_prefix(subject_section)
-    validated_subject = validate_subject_header(subject_candidate, require_non_empty=True)
+    validated_subject = validate_subject_header(
+        subject_candidate,
+        require_non_empty=True,
+        max_length=max_subject_length,
+    )
     if "\x00" in body:
         raise HeaderValidationError("Email body contains disallowed NUL characters")
     for ch in body:
@@ -718,6 +725,7 @@ def build_validated_email_message(
     body: Any,
     attachments: list[PreparedAttachment] | None = None,
     require_non_empty_subject: bool = False,
+    max_subject_length: int | None = None,
 ) -> tuple[EmailMessage, str, str]:
     """Validate all final header values and build an EmailMessage with email.policy.SMTP.
 
@@ -731,7 +739,11 @@ def build_validated_email_message(
     """
     formatted_from, clean_sender_email = build_validated_from_header(sender_name, sender_email)
     clean_to = validate_email_address(recipient_email, field_name="Recipient email")
-    clean_subject = validate_subject_header(subject, require_non_empty=require_non_empty_subject)
+    clean_subject = validate_subject_header(
+        subject,
+        require_non_empty=require_non_empty_subject,
+        max_length=max_subject_length,
+    )
 
     body_text = "" if body is None else str(body)
     if "\x00" in body_text:

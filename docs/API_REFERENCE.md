@@ -13,10 +13,35 @@ Enforced globally on `/api/*` by `_enforce_local_api_security()` ([backend/secur
 - **CSRF & `Origin` Protection (`POST`, `PUT`, `PATCH`, `DELETE`, plus `Origin`/`Referer` on `GET /api/session` and `GET /api/gmail/auth`)**:
   - Requires `Origin` (or `Referer` origin fallback) in `ALLOWED_ORIGINS` (`http://localhost:{3000,3001,5173}` or `http://127.0.0.1:{3000,3001,5173}`).
   - State-changing requests require header `X-MailCo-Token: <token>` matching `SESSION_CSRF_TOKEN`, else `403 {"error": "Missing or invalid CSRF token"}`.
+- **Global Response Security Headers (`backend/security.py:_apply_global_security_headers`)**:
+  - **All responses (`200`, `400`, `403`, `404`, `405`, `413`, `429`, `500`)**: `X-Content-Type-Options: nosniff` and `X-Frame-Options: DENY`.
+  - **Sensitive endpoints (`/api/session`, `/api/gmail/*`, `/api/emails*`, `/api/drafts*`)**: `Cache-Control: no-store`.
+  - **Token & OAuth callback endpoints (`/api/session`, `/api/gmail/callback`)**: `Referrer-Policy: no-referrer`.
+  - **Compatibility safeguards**: `Cross-Origin-Opener-Policy` is intentionally omitted so `window.opener.postMessage` continues working in the Gmail OAuth popup; the frontend HTML document's referrer policy is never set to `no-referrer` so `_request_origin_is_trusted()` retains its `Referer` fallback.
+- **Endpoint Rate Limiting (`backend/rate_limit.py`, `frontend/services/api.js`)**:
+  - Thread-safe in-process sliding-window rate limiter using `time.monotonic`, bounded to `4,096` tracked keys (LRU eviction + expired-bucket pruning), and keyed strictly on `request.remote_addr` (`X-Forwarded-For`, `X-Real-IP`, and `Forwarded` are ignored).
+  - Runs **after** `Host`, `Origin`/`Referer`, and `X-MailCo-Token` validation (so cross-origin pages cannot consume the user's rate-limit budget) and **before** body reads, parsing, network calls, or storage mutations.
+  - Exceeding a limit returns **`HTTP 429 Too Many Requests`** with header `Retry-After: <ceil_seconds>` and JSON `{"error": "Rate limit exceeded. Please wait <N> seconds before trying again.", "retryAfterSeconds": <N>}`. `frontend/services/api.js` surfaces the wait duration in `error.message` / `error.retryAfterSeconds` and **never** auto-retries `429` or triggers `403` CSRF rotation.
+  - **Unthrottled routes**: 5-second `GET /api/campaigns` polling, `GET /api/emails` listing, `GET /api/analytics`, `GET /api/template`, `GET /api/resume`, `GET /api/gmail/status`, `GET /api/health`, `GET /api/session`, frequent `POST /api/emails/<id>/star` & `POST /api/emails/<id>/read` toggles, and direct Python background-scheduler calls to `execute_campaign_send()`.
 - **Request, Upload & Payload Validation Limits (`backend/config.py`, `backend/payload_validation.py`)**:
-  - **Validation Execution Order (all state-changing endpoints)**: `Host` + `Origin`/`Referer` + `X-MailCo-Token` (`403`) -> bounded stream byte size (`413`, enforced even when `Content-Length` is omitted or chunked) -> `Content-Type` media check (`415`) -> strict RFC 8259 JSON object parse (rejecting `NaN`/`Infinity`, non-object roots, `> 16` nesting depth, `> 2^53-1` integers, `bool`-as-`int`, and unknown keys with `400`) -> schema & semantic validation (`400`) — **all before acquiring `STORAGE_LOCK` or mutating disk files**.
-  - **Standard Error Shape**: `{"error": "<safe human-readable message>"}` (`400` validation, `403` auth/CSRF, `404` not found, `409` state conflict, `413` payload too large, `415` unsupported media type, `429` OAuth state capacity, `500` sanitized server error, `503` lock timeout). Never echoes raw exception strings, file contents, or recipient lists.
+  - **Validation Execution Order (all state-changing endpoints)**: `Host` + `Origin`/`Referer` + `X-MailCo-Token` (`403`) -> endpoint rate limit (`429`) -> bounded stream byte size (`413`, enforced even when `Content-Length` is omitted or chunked) -> `Content-Type` media check (`415`) -> strict RFC 8259 JSON object parse (iterative bracket-depth pre-check + non-recursive tree walk `<= 16`, rejecting **duplicate object keys**, `NaN`/`Infinity`, non-object roots, `> 2^53-1` integers, `bool`-as-`int`, and unknown keys with `400`) -> schema & semantic validation (`400`) — **all before acquiring `STORAGE_LOCK` or mutating disk files**.
+  - **Standard Error Shape**: `{"error": "<safe human-readable message>"}` (`400` validation, `403` auth/CSRF, `404` not found, `405` method not allowed, `409` state conflict, `413` payload too large, `415` unsupported media type, `429` rate limit / OAuth state capacity, `500` sanitized server error, `503` lock timeout). Never echoes raw exception strings, invalid input values, file contents, or recipient lists.
   - **Email attachments (`backend/email_security.py`)**: max **`5` files** (`MAX_ATTACHMENTS_COUNT`), **`10 MB` per file** (`MAX_ATTACHMENT_SIZE_BYTES`, shared with `POST /api/resume/upload`), **`15 MB` combined** (`MAX_TOTAL_ATTACHMENTS_BYTES`), allowlisted **`ALLOWED_ATTACHMENT_EXTENSIONS`** (`.pdf`, `.doc`, `.docx`, `.txt`, `.md`, `.rtf`, `.png`, `.jpg`, `.jpeg`, `.csv`, `.xlsx`, `.ppt`, `.pptx`).
+
+### Endpoint Rate Limits Table (`backend/rate_limit.py`)
+
+| Endpoint | Limit / Window | Rationale Against Real UI Usage |
+| :--- | :---: | :--- |
+| `POST /api/recipients/upload` | `20` / `60s` | Allows rapid iterative CSV/XLSX fixes during campaign setup while bounding in-memory ZIP/XML decompression. |
+| `POST /api/campaigns` | `20` / `60s` | Far above manual campaign creation frequency; blocks scripted campaign-file flooding. |
+| `POST /api/campaigns/<int:campaign_id>/send` | `10` / `60s` | Protects SMTP login/delivery from tight-loop send retries while allowing manual retries across drafts. |
+| `POST /api/campaigns/<int:campaign_id>/cancel` | `30` / `60s` | Permits responsive `Stop Sending` / scheduled cancellations across multiple campaigns. |
+| `DELETE /api/campaigns/<int:campaign_id>` | `30` / `60s` | Allows batch cleanup of old draft/completed campaigns in the UI without throttling normal clicks. |
+| `POST /api/template` | `30` / `60s` | Supports frequent `Ctrl+S` / Save clicks while editing templates (`TEMPLATE_LOCK` + dual trial renders). |
+| `POST /api/resume/upload` / `DELETE /api/resume/<filename>` | `15` / `60s`, `20` / `60s` | Covers replacing/removing active `10 MB` PDF resumes on the Profile page. |
+| `GET /api/gmail/auth` / `GET /api/gmail/callback` | `40` / `60s`, `40` / `60s` | Sized slightly above the `32`-slot pending PKCE state capacity so `32`-state OAuth capacity (`429`) and expired-slot purge remain independently reachable while bounding burst requests (`Origin` checked before `/api/gmail/auth` budget). |
+| `POST /api/emails/sync` | `12` / `60s` | Each sync fetches up to `50` Gmail messages (`1` list + `50` message GETs); `12/min` (`1` every `5s`) protects Google API quota. |
+| `POST /api/email/send` / `POST /api/compose/send` / `POST /api/compose/upload` | `20` / `60s`, `20` / `60s`, `30` / `60s` | Prevents accidental automated SMTP loops from the single-email compose modal while allowing multi-file uploads. |
 
 ### Payload & Resource Limits Justification Table
 
@@ -26,16 +51,16 @@ Enforced globally on `/api/*` by `_enforce_local_api_security()` ([backend/secur
 | `MAX_RECIPIENT_UPLOAD_BYTES` | `5 MB` (`5,242,880 B`) | Approved roadmap limit; comfortably fits 5,000 structured CSV/XLSX contact rows while bounding in-memory `BytesIO` usage. |
 | `MAX_RECIPIENT_UPLOAD_ROWS` | `5,000` data rows | Approved roadmap limit (header excluded; blank visual spacer rows skipped up to a `25,100` physical-line anti-abuse ceiling). |
 | `MAX_SPREADSHEET_COLUMNS` / `MAX_SPREADSHEET_CELL_CHARS` | `64` cols / `2,000` chars | Prevents wide-sheet and single-cell memory spikes while accommodating CRM exports with extra notes columns. |
-| `MAX_XLSX_ZIP_MEMBERS` / `MAX_XLSX_UNCOMPRESSED_BYTES` / `MAX_XLSX_COMPRESSION_RATIO` | `64` / `25 MB` / `100:1` | Blocks ZIP/XML bombs before ElementTree parses worksheet XML; real single-sheet 5,000-row `.xlsx` files use ~12–20 ZIP entries and `< 5 MB` uncompressed XML. |
-| `MAX_CAMPAIGN_RECIPIENTS` | `2,000` unique emails | Approved roadmap limit; protects single-user Gmail/SMTP accounts (Gmail daily consumer/Workspace limits are 500–2,000/day). |
-| `MAX_CAMPAIGN_NAME_CHARS` | `120` chars | Fits descriptive outreach titles cleanly in dashboard cards and notices without UI overflow. |
+| `MAX_XLSX_ZIP_MEMBERS` / `MAX_XLSX_UNCOMPRESSED_BYTES` / `MAX_XLSX_COMPRESSION_RATIO` / `MAX_XLSX_TOTAL_CELLS` / `MAX_XLSX_SHARED_STRINGS` | `64` / `25 MB` / `100:1` / `350,000` / `50,000` | Enforced on **actual decompressed byte streams** (rejecting forged ZIP headers and `<!DOCTYPE`/`<!ENTITY` XML declarations) before `openpyxl`/`ElementTree` parses XML. |
+| `MAX_CAMPAIGN_RECIPIENTS` | `2,000` unique emails | Approved roadmap API payload cap (**not** a guarantee of Gmail daily sending quota—typically `500`/day consumer or `2,000`/day Workspace—or inbox deliverability). |
+| `MAX_CAMPAIGN_NAME_CHARS` | `120` chars | Enforced on `POST /api/campaigns` creation; pre-existing saved campaigns (`121–200` chars) remain readable and sendable. |
 | `MAX_EMAIL_ADDRESS_CHARS` | `254` chars | RFC 5321 path / addr-spec maximum octet length. |
-| `MAX_RECIPIENT_FIELD_CHARS` / `MAX_RECIPIENT_INDUSTRY_CHARS` | `200` / `100` chars | Preserves full international names, titles, organizations, and locations while bounding Jinja2 variable expansion. |
-| `MAX_EMAIL_SUBJECT_CHARS` | `200` chars *(998 hard cap)* | Prevents unreadably long subject lines and RFC 2047 encoded-word overflow while keeping `998` as the RFC 5322 policy backstop. |
-| `MAX_EMAIL_BODY_BYTES` / `MAX_RENDERED_EMAIL_BYTES` | `100 KB` UTF-8 | Generous for plain-text outreach emails (~15,000 words) while stopping Jinja2 repetition/loop amplification (`'a' * 10**9`). |
+| `MAX_RECIPIENT_FIELD_CHARS` / `MAX_RECIPIENT_INDUSTRY_CHARS` | `200` / `100` chars | Enforced on new uploads and campaign creation (`MAX_LEGACY_RECIPIENT_FIELD_CHARS = 1,000` preserves send compatibility for pre-existing saved campaigns). |
+| `MAX_EMAIL_SUBJECT_CHARS` | `200` chars *(998 hard cap)* | Enforced on compose routes; campaign template rendering allows up to RFC 5322's `998`-char hard ceiling so legacy templates/campaigns remain sendable. |
+| `MAX_EMAIL_BODY_BYTES` / `MAX_RENDERED_EMAIL_BYTES` | `100 KB` UTF-8 | Generous for plain-text outreach emails (~15,000 words) while stopping Jinja2 repetition/loop/filter amplification (`'a' * 10**9`, `center(10**9)`). |
 | `MAX_TEMPLATE_BYTES` | `64 KB` (`65,536` UTF-8 B) | Approved roadmap limit measured strictly in UTF-8 bytes. |
-| `MAX_TEMPLATE_RANGE_ITEMS` | `1,000` items | Bounds `{% for i in range(...) %}` loops inside `_BoundedSandboxedEnvironment` without breaking legitimate list formatting. |
-| `MAX_SCHEDULE_HORIZON_DAYS` | `365` days | Covers annual recruiting cycles while rejecting absurd far-future timestamps (e.g., year `9999`). |
+| `MAX_TEMPLATE_RANGE_ITEMS` / `MAX_TEMPLATE_AST_NODES` / `MAX_TEMPLATE_LOOP_DEPTH` / `MAX_TEMPLATE_FILTER_WIDTH` | `1,000` / `1,500` / `3` / `4,000` | Bounds AST complexity, loop nesting, `range()`, printf `%` / `.format()` widths, padding filters, and `str` methods (note: bounds memory amplification, not wall-clock CPU time within the loop budget). |
+| `MAX_SCHEDULE_HORIZON_DAYS` | `365` days | Enforced when creating new scheduled campaigns; pre-existing scheduled campaigns beyond 365 days remain readable and executable. |
 | `MAX_CAMPAIGN_CREATE_JSON_BYTES` / `MAX_TEMPLATE_SAVE_JSON_BYTES` / `MAX_COMPOSE_SEND_JSON_BYTES` / `MAX_SMALL_JSON_BYTES` | `8 MB` / `512 KB` / `512 KB` / `16 KB` | Sized for maximum valid payloads including `\uXXXX` ASCII JSON escaping of multibyte UTF-8 characters. |
 | `MAX_JSON_DEPTH` / `MAX_JSON_INT_ABS` | `16` levels / `2^53 - 1` | Blocks deeply nested parser recursion and IEEE-754 / JavaScript-unsafe integer precision loss. |
 

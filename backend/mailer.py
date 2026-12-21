@@ -32,6 +32,7 @@ def send_email_smtp(
     *,
     attachments: list[PreparedAttachment] | None = None,
     default_sender_name: str = "Adithya Narayan",
+    max_subject_length: int | None = None,
 ) -> None:
     """Validate headers/attachments, build an EmailMessage(policy=SMTP), and send via Gmail SSL.
 
@@ -64,6 +65,7 @@ def send_email_smtp(
         body=body,
         attachments=resolved_attachments,
         require_non_empty_subject=False,
+        max_subject_length=max_subject_length,
     )
 
     deliver_validated_email_message(

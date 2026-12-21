@@ -132,15 +132,45 @@ export async function apiRequest(endpoint, options = {}) {
   }
 
   if (!response.ok) {
-    const serverMessage =
+    let retryAfterSeconds = null;
+    if (response.status === 429) {
+      const headerVal = response.headers && typeof response.headers.get === 'function'
+        ? response.headers.get('retry-after') || response.headers.get('Retry-After')
+        : null;
+      const parsedHeader = headerVal !== null && headerVal !== '' ? Number.parseInt(headerVal, 10) : Number.NaN;
+      const bodyRetry =
+        data && typeof data === 'object' && Number.isFinite(Number(data.retryAfterSeconds))
+          ? Math.max(1, Math.ceil(Number(data.retryAfterSeconds)))
+          : null;
+      if (Number.isFinite(parsedHeader) && parsedHeader > 0) {
+        retryAfterSeconds = parsedHeader;
+      } else if (bodyRetry !== null) {
+        retryAfterSeconds = bodyRetry;
+      }
+    }
+
+    let serverMessage =
       (data && typeof data === 'object' && (data.error || data.message)) ||
       (typeof data === 'string' && !data.trim().startsWith('<') ? data.trim() : '') ||
       `Request failed (${response.status}${response.statusText ? ` ${response.statusText}` : ''})`;
+
+    if (
+      response.status === 429 &&
+      retryAfterSeconds !== null &&
+      !new RegExp(`\\b${retryAfterSeconds}\\s*(?:s|sec|second|seconds)\\b`, 'i').test(serverMessage)
+    ) {
+      const unit = retryAfterSeconds === 1 ? 'second' : 'seconds';
+      const base = serverMessage.replace(/[.!\s]+$/, '');
+      serverMessage = `${base}. Please wait ${retryAfterSeconds} ${unit} before trying again.`;
+    }
 
     const error = new Error(serverMessage);
     error.status = response.status;
     error.statusText = response.statusText;
     error.data = data;
+    if (retryAfterSeconds !== null) {
+      error.retryAfterSeconds = retryAfterSeconds;
+    }
     throw error;
   }
 

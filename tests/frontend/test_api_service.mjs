@@ -256,4 +256,45 @@ await assert.rejects(
 );
 console.log('PASS [4. Response & Error Parsing]: Plain text 200, JSON 400, and HTML 502 handled safely');
 
+// Scenario G: 429 Too Many Requests surfaces Retry-After wait time and NEVER auto-retries or refreshes CSRF
+let rateLimitFetchCalls = 0;
+let rateLimitSessionCalls = 0;
+globalThis.fetch = async (url) => {
+  if (url === '/api/session') {
+    rateLimitSessionCalls += 1;
+    return {
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      headers: { get: () => 'application/json' },
+      text: async () => JSON.stringify({ token: 'csrf-should-not-refresh' }),
+    };
+  }
+  rateLimitFetchCalls += 1;
+  return {
+    ok: false,
+    status: 429,
+    statusText: 'Too Many Requests',
+    headers: {
+      get: (name) => {
+        const lower = String(name || '').toLowerCase();
+        if (lower === 'content-type') return 'application/json';
+        if (lower === 'retry-after') return '17';
+        return null;
+      },
+    },
+    text: async () => JSON.stringify({ error: 'Too many requests.' }),
+  };
+};
+await assert.rejects(
+  () => apiRequest('/template', { method: 'POST', body: { content: 'Subject: Hi\n\nBody' } }),
+  (err) =>
+    err.status === 429 &&
+    err.retryAfterSeconds === 17 &&
+    /17\s*(s|sec|seconds)/i.test(err.message)
+);
+assert.equal(rateLimitFetchCalls, 1, '429 response must never be auto-retried');
+assert.equal(rateLimitSessionCalls, 0, '429 response must not trigger 403 CSRF token rotation');
+console.log('PASS [5. 429 Rate Limit Handling]: Retry-After surfaced cleanly with zero auto-retries');
+
 console.log('\nALL FRONTEND API SERVICE REGRESSION TESTS PASSED!');

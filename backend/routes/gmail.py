@@ -170,17 +170,17 @@ def gmail_auth():
         return jsonify({"auth_url": authorization_url, "state": state})
     except OAuthStateCapacityError:
         logger.warning("Gmail OAuth state capacity reached (category=oauth_state_capacity_exceeded)")
-        return (
-            jsonify(
-                {
-                    "error": (
-                        "Too many pending Gmail authorization requests. "
-                        "Please complete or wait for existing attempts to expire."
-                    )
-                }
-            ),
-            429,
+        resp = jsonify(
+            {
+                "error": (
+                    "Too many pending Gmail authorization requests. "
+                    "Please complete or wait for existing attempts to expire."
+                ),
+                "retryAfterSeconds": 60,
+            }
         )
+        resp.headers["Retry-After"] = "60"
+        return resp, 429
     except FileNotFoundError:
         return (
             jsonify(

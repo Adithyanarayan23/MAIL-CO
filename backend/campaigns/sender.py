@@ -39,7 +39,7 @@ from backend.mailer import send_email_smtp
 from backend.recipients import _normalize_recipient_entry
 from backend.resume import _get_active_resume_path
 from backend.storage import STORAGE_LOCK, load_campaigns, load_emails, save_campaigns, save_emails
-from backend.templates_engine import _SANDBOXED_JINJA_ENV
+from backend.templates_engine import compile_validated_template
 
 logger = logging.getLogger(__name__)
 
@@ -179,8 +179,8 @@ def execute_campaign_send(
                 raw_template = f.read()
             if not raw_template or not raw_template.strip():
                 return _fail_preflight("Email template is empty", 500)
-            template = _SANDBOXED_JINJA_ENV.from_string(raw_template)
-        except (OSError, TemplateError) as exc:
+            template = compile_validated_template(raw_template)
+        except (OSError, TemplateError, RecursionError) as exc:
             logger.warning("Failed to compile email template (%s)", type(exc).__name__)
             return _fail_preflight("Invalid or unreadable email template", 500)
 
@@ -221,7 +221,14 @@ def execute_campaign_send(
             ):
                 continue
             try:
-                parsed = _normalize_recipient_entry(raw_rec, strict_email=True)
+                # Preserve send compatibility for pre-existing saved campaigns whose recipient
+                # metadata exceeded the tighter Step 1.3 creation caps while still enforcing
+                # strict email syntax and CR/LF/control-character rejection.
+                parsed = _normalize_recipient_entry(
+                    raw_rec,
+                    strict_email=True,
+                    enforce_length_limits=False,
+                )
                 if not parsed:
                     continue
                 key = parsed["email"].lower()
@@ -356,9 +363,20 @@ def execute_campaign_send(
                 context["location"] = location
                 context["Location"] = location
 
-            subject, body = render_validated_campaign_template(raw_template, template, context)
+            subject, body = render_validated_campaign_template(
+                raw_template,
+                template,
+                context,
+                max_subject_length=998,
+            )
 
-            send_email_smtp(email_addr, subject, body, resume_path)
+            send_email_smtp(
+                email_addr,
+                subject,
+                body,
+                resume_path,
+                max_subject_length=998,
+            )
             newly_sent_count += 1
 
             # Persist recipient 'sent' status immediately after SMTP returns to minimize
