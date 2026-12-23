@@ -1,6 +1,6 @@
 # MAIL-CO Engineering Roadmap (`docs/ROADMAP.md`)
 
-> **Current Milestone**: **Phase 1 In Progress — Steps 1.1, 1.2 & 1.3 Complete** (Phase 0 complete; Step 1.1 Email Header, Template & Attachment Security, Step 1.2 Credential, OAuth & Atomic Persistence Security, and Step 1.3 Upload Security, Payload Validation & API Hardening completed).
+> **Current Milestone**: **Phase 1 Complete — Steps 1.1, 1.2, 1.3 & 1.4 Verified** (Phase 0 complete; Step 1.1 Email Header, Template & Attachment Security, Step 1.2 Credential, OAuth & Atomic Persistence Security, Step 1.3 Upload Security, Payload Validation & API Hardening, and Step 1.4 Frontend Lifecycle, Concurrency & State Management Hardening completed).
 
 ---
 
@@ -60,11 +60,13 @@ flowchart LR
 - **Verified Tests ([tests/test_phase1_step1_3_upload_payload_security.py](../tests/test_phase1_step1_3_upload_payload_security.py), [tests/test_phase1_step1_3_followup.py](../tests/test_phase1_step1_3_followup.py), [tests/frontend/test_api_service.mjs](../tests/frontend/test_api_service.mjs) & [tests/frontend/app_integration.test.jsx](../tests/frontend/app_integration.test.jsx))**:
   - Covered rate-limiter concurrency (32 threads behind a barrier x 20 loops), window expiration, `4,096`/LRU bounds, `remote_addr`-only keying, cross-origin non-consumption, unthrottled polling/toggles, pre-parse `429` ordering, scheduler isolation, frontend `429` `Retry-After` without auto-retry, global headers across `200`/`400`/`403`/`404`/`405`/`413`/`429`/`500` & real Werkzeug server, raw-socket chunked upload bounding, zero-tempfile multipart upload, iterative deep-JSON & duplicate-key rejection, XLSX forged ZIP sizes, `<!DOCTYPE`/`<!ENTITY` billion-laughs & cell-count bombs, hostile template filter/method/`%`/AST/loop amplification, shipped template & macro compatibility, legacy campaign read/send compatibility, and non-echoing error/scheduler redaction.
 
-### Step 1.4 — Frontend High-Priority Lifecycle & Lock Parity
-- **Implementation**:
-  - Add post-unmount guards to `CampaignCreationPage.handleFileUpload`, `TemplatePage`, and `AnalyticsPage` (`campaign.stats || {}` fallback + `{{ name }}` legend item), and add `lifecycleGenRef` + synchronous `useRef` mutation locks to `useCompose`, `useResume`, `useGmail`, and `useEmails`.
-- **Tests (`tests/frontend/hooks_checkpoint1.test.jsx` & `app_integration.test.jsx`)**:
-  - Unmounting `CampaignCreationPage` mid-CSV upload or `TemplatePage` mid-save suppresses stale state updates/alerts; same-tick double calls to `handleSendEmail`, `handleResumeUpload`, and `syncEmails` issue at most one HTTP request.
+### Step 1.4 — Frontend Lifecycle, Concurrency & State Management Hardening — **COMPLETED**
+- **Implemented**:
+  - Added monotonic `lifecycleGenRef` protection, token-owned synchronous `useRef` mutation locks, and bounded single-flight + trailing read reconciliation across [frontend/hooks/useCompose.js](../frontend/hooks/useCompose.js), [frontend/hooks/useResume.js](../frontend/hooks/useResume.js), [frontend/hooks/useGmail.js](../frontend/hooks/useGmail.js), and [frontend/hooks/useEmails.js](../frontend/hooks/useEmails.js) (synchronous draft snapshot & revision counter in `useCompose` preserving newer edits and preventing duplicate sends/auto-retries; serialized upload/delete + `readEpochRef` stale-GET discard in `useResume`; OAuth initiation & sync locks + read-only reconciliation in `useGmail`; per-email field-isolated `read`/`starred` ownership, rollback isolation, `selectedEmail` sync, and Map cleanup in `useEmails`).
+  - Hardened stateful pages: [frontend/pages/CampaignCreationPage.jsx](../frontend/pages/CampaignCreationPage.jsx) (synchronous `recipientsSnapshotRef` merging uploads into latest manual edits, upload/submit locks, mid-upload submit prevention, post-unmount silence), [frontend/pages/TemplatePage.jsx](../frontend/pages/TemplatePage.jsx) (`draftRevisionRef` + `persistedRevisionRef` + `lastPersistedContent` tracking, synchronous save lock, `AbortController` load cleanup, backend-verified `{{ name }}` / `{{ company }}` / `{{ resume_attached }}` legend), and [frontend/pages/AnalyticsPage.jsx](../frontend/pages/AnalyticsPage.jsx) (loading/error/unavailable `'—'` vs. genuine numeric `0` distinction, `Retry` action, `AbortController` cleanup, safe `campaign.stats` / `createdAt` fallbacks).
+  - Hardened CSRF session coordination in [frontend/services/api.js](../frontend/services/api.js): coalesced concurrent `/api/session` refreshes (`inflightSessionPromise`), token-generation tracking (`cachedCsrfGeneration`) reusing already-rotated tokens on delayed `403`s, CSRF-vs-origin `403` discrimination, `isAbortError` helper, and `AbortSignal` checks before retry without leaking caller signals to `/api/session`.
+- **Verified Tests ([tests/frontend/step1_4_lifecycle_concurrency.test.jsx](../tests/frontend/step1_4_lifecycle_concurrency.test.jsx) & [tests/frontend/test_api_service.mjs](../tests/frontend/test_api_service.mjs))**:
+  - `16` deterministic mounted `StrictMode` & deferred-promise tests + coalesced/stale-generation/abort CSRF unit tests in `test_api_service.mjs`, all demonstrated fail-first on `74b025f` and passing alongside all existing frontend & backend suites.
 
 ---
 

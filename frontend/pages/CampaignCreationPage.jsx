@@ -8,15 +8,19 @@
 //
 // RESPONSIBILITIES:
 // - Manage local form state for name, recipients, and resume flag
-// - Upload CSV/Excel recipient lists and merge structured metadata
-// - Validate scheduled dates/times across DST boundaries
-// - Render a live "Review Before Scheduling" confirmation summary
-// - Submit normalized campaign payloads to parent onCreateCampaign
+// - Upload CSV/Excel recipient lists with synchronous upload locking,
+//   merging structured metadata non-destructively into the latest
+//   manually edited recipient state
+// - Prevent duplicate or mid-upload campaign submissions and suppress
+//   obsolete alerts, validation messages, and state updates after
+//   navigation/unmount via monotonic lifecycle generation tracking
+// - Validate scheduled dates/times across DST boundaries and render a
+//   live "Review Before Scheduling" confirmation summary
 // ============================================================
 
-// SECTION 01: Imports
+// SECTION 01: Imports & Constants
 
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, Clock, FileText, Send, Upload } from 'lucide-react';
 
 import { apiRequest } from '../services/api.js';
@@ -35,7 +39,11 @@ import {
   mergeUploadedRecipients,
 } from '../utils/recipientHelpers.js';
 
-// SECTION 02: Component Definition and Local State
+const MAX_RECIPIENT_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MB (server remains authoritative)
+const MAX_CAMPAIGN_RECIPIENTS = 2000;
+const ALLOWED_RECIPIENT_EXTENSIONS = ['.csv', '.xlsx'];
+
+// SECTION 02: Component Definition, Lifecycle Generation & Local State
 
 /**
  * Campaign creation and scheduling page.
@@ -51,10 +59,6 @@ import {
  * @param {string} [props.initialScheduledTimezone]
  * @returns {JSX.Element}
  */
-const MAX_RECIPIENT_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MB (server remains authoritative)
-const MAX_CAMPAIGN_RECIPIENTS = 2000;
-const ALLOWED_RECIPIENT_EXTENSIONS = ['.csv', '.xlsx'];
-
 export function CampaignCreationPage({
   onCreateCampaign,
   onCancel,
@@ -74,14 +78,14 @@ export function CampaignCreationPage({
 
   // Delivery & scheduling state ('draft' | 'now' | 'schedule')
   const [deliveryMode, setDeliveryMode] = useState(initialDeliveryMode);
-  const initialTimezone = React.useMemo(
+  const initialTimezone = useMemo(
     () =>
       initialScheduledTimezone && isValidTimezoneId(initialScheduledTimezone)
         ? normalizeTimezoneId(initialScheduledTimezone)
         : detectUserTimezone(),
     [initialScheduledTimezone]
   );
-  const initialScheduleDefaults = React.useMemo(
+  const initialScheduleDefaults = useMemo(
     () => getDefaultScheduleInputs(initialTimezone),
     [initialTimezone]
   );
@@ -94,9 +98,85 @@ export function CampaignCreationPage({
   );
   const [formError, setFormError] = useState('');
 
+  // Lifecycle generation & synchronous operation ownership refs:
+  // - `recipientsSnapshotRef` keeps `recipients` text and `recipientRecords` metadata
+  //   synchronized synchronously on every edit/merge so an asynchronous upload merges
+  //   into the latest manual edits rather than a stale pre-upload render closure.
+  // - `uploadLockRef` & `submitLockRef` prevent overlapping uploads, duplicate submits,
+  //   and submitting while an upload is still in flight.
+  const isMountedRef = useRef(true);
+  const lifecycleGenRef = useRef(0);
+  const uploadLockRef = useRef(null);
+  const submitLockRef = useRef(null);
+  const formRevisionRef = useRef(0);
+  const recipientsSnapshotRef = useRef({
+    text: '',
+    records: {},
+  });
+
+  const isActiveGeneration = useCallback(
+    (gen) => isMountedRef.current && lifecycleGenRef.current === gen,
+    []
+  );
+
+  const syncUploadLock = useCallback((token, isLocked) => {
+    if (!isLocked) {
+      if (uploadLockRef.current && uploadLockRef.current.token === token) {
+        uploadLockRef.current = null;
+        if (isMountedRef.current) {
+          setUploading(false);
+        }
+      }
+      return;
+    }
+    if (uploadLockRef.current && uploadLockRef.current.token !== token) {
+      return;
+    }
+    uploadLockRef.current = { token };
+    if (isMountedRef.current) {
+      setUploading(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    lifecycleGenRef.current += 1;
+    isMountedRef.current = true;
+    if (!uploadLockRef.current) {
+      setUploading(false);
+    }
+    return () => {
+      isMountedRef.current = false;
+      lifecycleGenRef.current += 1;
+    };
+  }, []);
+
+  const handleRecipientsTextChange = (nextText) => {
+    // Prune metadata entries for email addresses completely removed from the manual list
+    // only when no upload is in flight, while keeping surviving structured records intact
+    // so text and structured metadata stay consistent.
+    const survivingKeys = new Set(
+      getUniqueRecipientEmails(nextText).map((addr) => addr.toLowerCase())
+    );
+    const prevRecords = recipientsSnapshotRef.current.records;
+    const syncedRecords = {};
+    for (const [emailKey, rec] of Object.entries(prevRecords)) {
+      if (survivingKeys.has(emailKey)) {
+        syncedRecords[emailKey] = rec;
+      }
+    }
+    recipientsSnapshotRef.current = {
+      text: nextText,
+      records: syncedRecords,
+    };
+    formRevisionRef.current += 1;
+    setRecipients(nextText);
+    setRecipientRecords(syncedRecords);
+    if (formError) setFormError('');
+  };
+
   // SECTION 03: Derived Values and Schedule Validation
 
-  const timezoneOptions = React.useMemo(
+  const timezoneOptions = useMemo(
     () => getAvailableTimezones(scheduledTimezone),
     [scheduledTimezone]
   );
@@ -108,7 +188,7 @@ export function CampaignCreationPage({
       ? resolveScheduledDateTime(scheduleDate, scheduleTime, scheduledTimezone)
       : null;
 
-  const todayMinDate = React.useMemo(
+  const todayMinDate = useMemo(
     () => getTodayDateInputInTimezone(scheduledTimezone),
     [scheduledTimezone]
   );
@@ -117,66 +197,106 @@ export function CampaignCreationPage({
 
   /**
    * Upload a .csv or .xlsx recipient spreadsheet, merge structured metadata
-   * non-destructively with any manual textarea entries, and reset the file input.
+   * non-destructively with the latest manual textarea entries, and reset the file input.
    */
   const handleFileUpload = async (e) => {
-    const file = e.target.files[0];
-    if (file) {
-      setFormError('');
-      const lowerName = (file.name || '').trim().toLowerCase();
-      if (lowerName.endsWith('.xls')) {
-        setUploadedFile(null);
-        setFormError('Legacy .xls files are not supported. Please save your spreadsheet as .xlsx or .csv.');
-        e.target.value = '';
+    const target = e?.target;
+    const file = target?.files?.[0];
+    if (!file) {
+      return;
+    }
+
+    if (uploadLockRef.current || submitLockRef.current || isSubmitting) {
+      if (target && 'value' in target) {
+        target.value = '';
+      }
+      return;
+    }
+
+    formRevisionRef.current += 1;
+    setFormError('');
+    const lowerName = (file.name || '').trim().toLowerCase();
+    if (lowerName.endsWith('.xls')) {
+      setUploadedFile(null);
+      setFormError(
+        'Legacy .xls files are not supported. Please save your spreadsheet as .xlsx or .csv.'
+      );
+      if (target && 'value' in target) target.value = '';
+      return;
+    }
+    if (!ALLOWED_RECIPIENT_EXTENSIONS.some((ext) => lowerName.endsWith(ext))) {
+      setUploadedFile(null);
+      setFormError('Unsupported file type. Please upload a .csv or .xlsx spreadsheet.');
+      if (target && 'value' in target) target.value = '';
+      return;
+    }
+    if (typeof file.size === 'number' && file.size > MAX_RECIPIENT_UPLOAD_BYTES) {
+      setUploadedFile(null);
+      setFormError('Recipient file exceeds the 5 MB upload limit.');
+      if (target && 'value' in target) target.value = '';
+      return;
+    }
+
+    const opGen = lifecycleGenRef.current;
+    const startFormRevision = formRevisionRef.current;
+    const lockToken = Symbol('recipient-upload');
+    syncUploadLock(lockToken, true);
+    setUploadedFile(file);
+
+    const formData = new FormData();
+    formData.append('file', file);
+
+    try {
+      const data = await apiRequest('/recipients/upload', {
+        method: 'POST',
+        body: formData,
+      });
+
+      if (!isActiveGeneration(opGen)) {
         return;
       }
-      if (!ALLOWED_RECIPIENT_EXTENSIONS.some((ext) => lowerName.endsWith(ext))) {
-        setUploadedFile(null);
-        setFormError('Unsupported file type. Please upload a .csv or .xlsx spreadsheet.');
-        e.target.value = '';
+
+      // Merge into the LATEST recipient text & records snapshot so manual edits typed
+      // while the upload request was in flight are preserved without loss or duplication.
+      const latestSnap = recipientsSnapshotRef.current;
+      const { nextRecords, mergedText } = mergeUploadedRecipients(
+        latestSnap.text,
+        latestSnap.records,
+        data?.recipients
+      );
+
+      recipientsSnapshotRef.current = {
+        text: mergedText,
+        records: nextRecords,
+      };
+      setRecipientRecords(nextRecords);
+      setRecipients(mergedText);
+
+      if (data?.warning) {
+        setFormError(data.warning);
+        alert(`Successfully loaded ${data.count} recipients from file.\n\n${data.warning}`);
+      } else {
+        alert(`Successfully loaded ${data?.count ?? 0} recipients from file`);
+      }
+    } catch (error) {
+      console.error('Error uploading file:', error);
+      if (!isActiveGeneration(opGen)) {
         return;
       }
-      if (typeof file.size === 'number' && file.size > MAX_RECIPIENT_UPLOAD_BYTES) {
-        setUploadedFile(null);
-        setFormError('Recipient file exceeds the 5 MB upload limit.');
-        e.target.value = '';
-        return;
-      }
-
-      setUploading(true);
-      setUploadedFile(file);
-      const formData = new FormData();
-      formData.append('file', file);
-
-      try {
-        const data = await apiRequest('/recipients/upload', {
-          method: 'POST',
-          body: formData,
-        });
-
-        const { nextRecords, mergedText } = mergeUploadedRecipients(
-          recipients,
-          recipientRecords,
-          data.recipients
-        );
-
-        setRecipientRecords(nextRecords);
-        setRecipients(mergedText);
-        if (data.warning) {
-          setFormError(data.warning);
-          alert(`Successfully loaded ${data.count} recipients from file.\n\n${data.warning}`);
-        } else {
-          alert(`Successfully loaded ${data.count} recipients from file`);
-        }
-      } catch (error) {
-        console.error('Error uploading file:', error);
-        setUploadedFile(null);
-        const msg = error.status ? error.message : 'Failed to parse file';
+      setUploadedFile(null);
+      const msg = error.status ? error.message : 'Failed to parse file';
+      // Do not clobber a newer validation message if the user modified the form after upload start,
+      // unless no newer validation error was set.
+      if (formRevisionRef.current === startFormRevision) {
         setFormError(msg);
-        alert(error.status ? `Error: ${error.message}` : 'Failed to parse file');
-      } finally {
-        setUploading(false);
-        e.target.value = '';
+      } else {
+        setFormError((prev) => prev || msg);
+      }
+      alert(error.status ? `Error: ${error.message}` : 'Failed to parse file');
+    } finally {
+      syncUploadLock(lockToken, false);
+      if (target && 'value' in target) {
+        target.value = '';
       }
     }
   };
@@ -186,6 +306,7 @@ export function CampaignCreationPage({
    * default schedule inputs if none were present yet.
    */
   const handleSelectDeliveryMode = (nextMode) => {
+    formRevisionRef.current += 1;
     setFormError('');
     if (nextMode === 'schedule' && (!scheduleDate || !scheduleTime)) {
       const defaults = getDefaultScheduleInputs(scheduledTimezone);
@@ -200,24 +321,37 @@ export function CampaignCreationPage({
    * before submission so a schedule selected minutes earlier cannot slip into the past.
    */
   const handleCreate = async () => {
+    // Block duplicate clicks or submissions while a recipient spreadsheet upload is still running.
+    if (isSubmitting || uploading || uploadLockRef.current || submitLockRef.current) {
+      return;
+    }
+
+    formRevisionRef.current += 1;
     setFormError('');
     const trimmedName = campaignName.trim();
     if (!trimmedName) {
       setFormError('Campaign name is required.');
       return;
     }
-    if (uniqueEmails.length === 0) {
+
+    // Read authoritative snapshot so synchronous edits before re-render are never missed.
+    const latestSnap = recipientsSnapshotRef.current;
+    const currentUniqueEmails = getUniqueRecipientEmails(latestSnap.text);
+    if (currentUniqueEmails.length === 0) {
       setFormError('At least one valid recipient email is required.');
       return;
     }
-    if (uniqueEmails.length > MAX_CAMPAIGN_RECIPIENTS) {
+    if (currentUniqueEmails.length > MAX_CAMPAIGN_RECIPIENTS) {
       setFormError(
-        `A campaign can contain at most ${MAX_CAMPAIGN_RECIPIENTS} unique recipients (${uniqueEmails.length} currently entered).`
+        `A campaign can contain at most ${MAX_CAMPAIGN_RECIPIENTS} unique recipients (${currentUniqueEmails.length} currently entered).`
       );
       return;
     }
 
-    const structuredRecipients = buildStructuredRecipients(uniqueEmails, recipientRecords);
+    const structuredRecipients = buildStructuredRecipients(
+      currentUniqueEmails,
+      latestSnap.records
+    );
 
     const payload = {
       name: trimmedName,
@@ -248,10 +382,21 @@ export function CampaignCreationPage({
       payload.sendImmediately = true;
     }
 
+    const opGen = lifecycleGenRef.current;
+    const startFormRevision = formRevisionRef.current;
+    const submitToken = Symbol('campaign-submit');
+    submitLockRef.current = { token: submitToken };
+
     try {
       await onCreateCampaign(payload);
     } catch (err) {
-      setFormError(err?.message || 'Failed to create campaign.');
+      if (isActiveGeneration(opGen) && formRevisionRef.current === startFormRevision) {
+        setFormError(err?.message || 'Failed to create campaign.');
+      }
+    } finally {
+      if (submitLockRef.current && submitLockRef.current.token === submitToken) {
+        submitLockRef.current = null;
+      }
     }
   };
 
@@ -298,6 +443,7 @@ export function CampaignCreationPage({
               type="text"
               value={campaignName}
               onChange={(e) => {
+                formRevisionRef.current += 1;
                 setCampaignName(e.target.value);
                 if (formError) setFormError('');
               }}
@@ -319,6 +465,7 @@ export function CampaignCreationPage({
                   type="file"
                   accept=".xlsx,.csv"
                   onChange={handleFileUpload}
+                  disabled={uploading || isSubmitting}
                   className="hidden"
                 />
                 <span className="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded cursor-pointer inline-block text-sm">
@@ -341,10 +488,7 @@ export function CampaignCreationPage({
             </label>
             <textarea
               value={recipients}
-              onChange={(e) => {
-                setRecipients(e.target.value);
-                if (formError) setFormError('');
-              }}
+              onChange={(e) => handleRecipientsTextChange(e.target.value)}
               placeholder="john@google.com&#10;sarah@microsoft.com"
               className="w-full h-32 border border-gray-300 rounded px-3 py-2 outline-none focus:ring-2 focus:ring-blue-500 font-mono text-sm"
             />
@@ -358,6 +502,7 @@ export function CampaignCreationPage({
                 type="checkbox"
                 checked={attachResume}
                 onChange={(e) => {
+                  formRevisionRef.current += 1;
                   setAttachResume(e.target.checked);
                   if (formError) setFormError('');
                 }}
@@ -454,6 +599,7 @@ export function CampaignCreationPage({
                       value={scheduleDate}
                       min={todayMinDate}
                       onChange={(e) => {
+                        formRevisionRef.current += 1;
                         setScheduleDate(e.target.value);
                         if (formError) setFormError('');
                       }}
@@ -469,6 +615,7 @@ export function CampaignCreationPage({
                       type="time"
                       value={scheduleTime}
                       onChange={(e) => {
+                        formRevisionRef.current += 1;
                         setScheduleTime(e.target.value);
                         if (formError) setFormError('');
                       }}
@@ -483,6 +630,7 @@ export function CampaignCreationPage({
                     <select
                       value={scheduledTimezone}
                       onChange={(e) => {
+                        formRevisionRef.current += 1;
                         setScheduledTimezone(e.target.value);
                         if (formError) setFormError('');
                       }}

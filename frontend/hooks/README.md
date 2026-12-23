@@ -17,10 +17,10 @@ No domain hook ever imports another domain hook or receives `setCurrentPage`. Cr
 | Hook File | Lines | Owned State & Refs | Direct Dependencies | Injected Coordinator Inputs |
 | :--- | ---: | :--- | :--- | :--- |
 | `useLatest.js` | 30 | `ref` (`{ current: T }`) | `react` (`useEffect`, `useLayoutEffect`, `useRef`) | `value` (any latest prop, callback, or snapshot) |
-| `useResume.js` | 146 | `resume`, `resumeLoading`, `isMountedRef` | `react`, `../services/api.js`, `./useLatest.js` | None |
-| `useEmails.js` | 229 | `activeFolder`, `selectedEmail`, `emails`, `searchQuery`, `isMountedRef` + derived `folderCounts`, `folders`, `filteredEmails` | `react`, `../constants/navigation.js`, `../services/api.js`, `../utils/emailHelpers.js`, `./useLatest.js` | None |
-| `useGmail.js` | 264 | `gmailConnected`, `gmailEmail`, `syncing`, `isMountedRef`, `popupWindowRef`, `popupPollTimerRef` | `react`, `../services/api.js`, `./useLatest.js` | `{ refreshEmails, navigateToUrl, openPopup, popupPollMs }` |
-| `useCompose.js` | 177 | `isComposeOpen`, `composeMinimized`, `composeTo`, `composeSubject`, `composeBody`, `composeAttachments`, `sending`, `fileInputRef`, `isMountedRef` | `react`, `../services/api.js`, `./useLatest.js` | `{ refreshEmails }` |
+| `useResume.js` | 290 | `resume`, `resumeLoading`, `isMountedRef`, `lifecycleGenRef`, `mutationLockRef`, `readEpochRef`, `activeReadRef` | `react`, `../services/api.js`, `./useLatest.js` | None |
+| `useEmails.js` | 450 | `activeFolder`, `selectedEmail`, `emails`, `searchQuery`, `isMountedRef`, `lifecycleGenRef`, `activeLoadRef`, `pendingReadOpsRef`, `pendingStarOpsRef` + derived `folderCounts`, `folders`, `filteredEmails` | `react`, `../constants/navigation.js`, `../services/api.js`, `../utils/emailHelpers.js`, `./useLatest.js` | None |
+| `useGmail.js` | 396 | `gmailConnected`, `gmailEmail`, `syncing`, `isMountedRef`, `lifecycleGenRef`, `connectLockRef`, `syncLockRef`, `popupWindowRef`, `popupPollTimerRef` | `react`, `../services/api.js`, `./useLatest.js` | `{ refreshEmails, navigateToUrl, openPopup, popupPollMs }` |
+| `useCompose.js` | 256 | `isComposeOpen`, `composeMinimized`, `composeTo`, `composeSubject`, `composeBody`, `composeAttachments`, `sending`, `fileInputRef`, `isMountedRef`, `lifecycleGenRef`, `sendLockRef`, `draftRevisionRef`, `draftSnapshotRef` | `react`, `../services/api.js`, `./useLatest.js` | `{ refreshEmails }` |
 | `useCampaigns.js` | 616 | `campaigns`, `selectedCampaign`, `campaignsLoading`, `campaignAction`, `campaignNotice`, `isMountedRef`, `lifecycleGenRef`, `actionLockRef`, `prevCampaignSnapRef`, `suppressNextAutoEmailSyncRef`, `campaignRefreshControllerRef` + derived `hasLiveScheduledOrSending`, `activeSelectedCampaign` | `react`, `../services/api.js`, `../services/campaignRefresh.js`, `../utils/campaignStatus.js`, `../utils/dateTime.js`, `./useLatest.js` | `{ refreshEmails, isPollingEnabled, onCampaignCreated }` |
 
 ## 3. Public Interfaces
@@ -87,16 +87,23 @@ No domain hook ever imports another domain hook or receives `setCurrentPage`. Cr
   - Passive 5-second `setInterval` runs strictly when `isPollingEnabled && hasLiveScheduledOrSending`, calls `loadCampaigns({ silent: true })`, never triggers `/send`, and cleans up via `clearInterval`.
   - Explicit send flows pass `suppressEmailSync: true` to `loadCampaigns` before calling `await refreshEmails()` so `shouldRefreshEmailsOnCampaignUpdate` does not trigger a duplicate `/api/emails?folder=all` fetch.
 
+- **Sibling Domain Hook Parity (`useCompose`, `useResume`, `useGmail`, `useEmails` — Step 1.4)**:
+  - **`useCompose`**: Maintains a synchronous `draftSnapshotRef` + `draftRevisionRef` alongside token-owned `sendLockRef` and `lifecycleGenRef`. Same-tick input edits are reflected immediately in `handleSendEmail()`; duplicate sends are blocked; newer draft edits typed while sending survive modal completion; failed sends preserve draft/attachments without auto-retrying; and unmounted sends never alert or call `refreshEmails`.
+  - **`useResume`**: Serializes upload and delete operations through token-owned `mutationLockRef` (`resumeLoading = true` for both), increments `readEpochRef` so older `GET /api/resume` calls cannot clobber newer mutations, aborts obsolete reads on cleanup, and reconciles obsolete-generation completions via one bounded `loadResume({ force: true })` pass.
+  - **`useGmail`**: Protects OAuth initiation (`connectLockRef`, released across callback success, denial, failure, popup close, and blocked-popup fallback) and manual sync (`syncLockRef`) against duplicate calls; validates `isActiveGeneration(opGen)` before opening popups or redirecting; preserves exact `event.origin` + `event.source` validation and `429` no-retry rules; and reconciles obsolete sync completions via read-only status + mailbox refreshes.
+  - **`useEmails`**: Coordinates `loadEmails()` via a single-flight runner with **one coalesced trailing refresh** (`<= 2` passes) and `AbortController` cleanup; uses per-email, per-field ownership maps (`pendingReadOpsRef`, `pendingStarOpsRef`) so duplicate same-field clicks on the same email are blocked while `read` + `star` on the same email and actions on different emails run independently with field-level rollback isolation, `selectedEmail` canonical synchronization, and automatic Map pruning.
+
 ## 5. Relevant Tests
 
 Run the mounted jsdom hook and coordinator suites from the repository root:
 
 ```bash
-npm run test:hooks
-npm run test:app
-# Or target individual checkpoint files directly:
+npm run test:hooks   # 44 mounted hook & page lifecycle/concurrency tests (checkpoint1 + checkpoint2 + step1_4)
+npm run test:app     # 5 mounted coordinator integration tests
+# Or target individual files directly:
 npx vitest run tests/frontend/hooks_checkpoint1.test.jsx --environment jsdom
 npx vitest run tests/frontend/hooks_checkpoint2.test.jsx --environment jsdom
+npx vitest run tests/frontend/step1_4_lifecycle_concurrency.test.jsx --environment jsdom
 ```
 
 And run the companion static/SSR/contract suites:
@@ -116,6 +123,5 @@ node tests/frontend/test_scheduled_campaigns_fe.mjs
 ## 7. Deferred Limitations (Recorded for Phase 2 & Repository-Wide Audit)
 
 - **Same-tab `Stop Sending` during synchronous send**: Because `POST /api/campaigns/:id/send` currently executes synchronously over a single HTTP request and holds `actionLockRef` (`type: 'sending'`) until the response returns, `Stop Sending` (`handleCancelCampaign`) is blocked in the initiating tab while that request is in flight. To be addressed when campaign sending moves to Phase 2 background execution.
-- **Frontend lock vs. backend idempotency**: `actionLockRef` prevents same-tab double-submits and overlapping UI mutations; it does not replace server-side idempotency, status transition guards (`409 Conflict`), or scheduler/sender locking across tabs and processes.
-- **Lifecycle & locking parity across sibling domain hooks**: `useResume`, `useEmails`, `useGmail`, and `useCompose` currently rely on `isMountedRef` booleans and UI `disabled` attributes (`useCompose` notes the absence of an in-handler synchronous ref lock); extending generation tracking and synchronous ref locking to sibling hooks is deferred to a dedicated review.
-- **`useCampaigns.js` responsibility density**: `useCampaigns.js` currently combines campaign state, refresh-controller wiring, passive polling, and four mutation flows in a single ~610-line module; evaluating a cleaner internal split for readability is deferred to the repository-wide audit.
+- **Frontend lock vs. backend idempotency**: Token-owned frontend `useRef` locks prevent same-tab double-submits and overlapping UI mutations; they do **not** guarantee backend idempotency or exactly-once SMTP delivery across network retries, browser tabs, or processes.
+- **`useCampaigns.js` responsibility density**: `useCampaigns.js` currently combines campaign state, refresh-controller wiring, passive polling, and four mutation flows in a single ~616-line module; evaluating a cleaner internal split for readability is deferred to Phase 2 background sending.

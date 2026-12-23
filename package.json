@@ -6,7 +6,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test:hooks": "vitest run tests/frontend/hooks_checkpoint1.test.jsx tests/frontend/hooks_checkpoint2.test.jsx --environment jsdom",
+    "test:hooks": "vitest run tests/frontend/hooks_checkpoint1.test.jsx tests/frontend/hooks_checkpoint2.test.jsx tests/frontend/step1_4_lifecycle_concurrency.test.jsx --environment jsdom",
     "test:app": "vitest run tests/frontend/app_integration.test.jsx --environment jsdom"
   },
   "dependencies": {

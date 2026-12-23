@@ -168,8 +168,9 @@ MAIL-CO uses state-driven routing (`currentPage` string in `MailCo`) rather than
 
 ### 4. Unmount & Cleanup
 
-When `MailCo` (or any individual hook) unmounts:
-- `useResume`, `useEmails`, `useGmail`, and `useCompose` flip their `isMountedRef.current = false` cleanup flags so late network promises skip state updates and alerts.
+When `MailCo` (or any individual hook or stateful page) unmounts:
+- `useResume`, `useEmails`, `useGmail`, and `useCompose` set `isMountedRef.current = false`, increment `lifecycleGenRef.current`, abort any active cancellable read (`AbortController` on `GET /api/resume` and `GET /api/emails?folder=all`), clear any Gmail OAuth popup monitor timers/listeners, and clear per-email pending operation maps so late promises never mutate state, trigger `alert()`s, or navigate.
+- `CampaignCreationPage`, `TemplatePage`, and `AnalyticsPage` similarly increment their page-scoped `lifecycleGenRef.current` on cleanup (and abort active `GET /api/template` / `GET /api/analytics` reads) so navigating away mid-request suppresses obsolete state updates, alerts, and validation banners.
 - `useCampaigns` clears its 5-second `setInterval` (if active), sets `isMountedRef.current = false`, increments `lifecycleGenRef.current`, resets `suppressNextAutoEmailSyncRef.current = false`, and calls `campaignRefreshControllerRef.current.resetLifecycle()` to detach any obsolete in-flight `GET /api/campaigns` runner.
 
 ---
@@ -198,46 +199,43 @@ When `MailCo` (or any individual hook) unmounts:
 - **Purpose**: Returns a stable `{ current: T }` ref object synchronized with the latest committed `value` inside `useLayoutEffect` (falling back to `useEffect` when `typeof window === 'undefined'` during Node SSR tests).
 - **Why it exists**: Allows `useCallback` handlers, intervals, and singleton controllers (`campaignRefreshControllerRef`) to invoke the latest `refreshEmails` or `onCampaignCreated` callback and read latest state snapshots without mutating `ref.current` during render or destabilizing function identities.
 
-#### 2. `useResume()` ([frontend/hooks/useResume.js](../frontend/hooks/useResume.js) — 146 lines)
-- **Purpose**: Manages the single active PDF resume lifecycle.
+#### 2. `useResume()` ([frontend/hooks/useResume.js](../frontend/hooks/useResume.js))
+- **Purpose**: Manages the single active PDF resume lifecycle with serialized upload/delete mutations and epoch-guarded reads.
 - **Inputs / Outputs**: Takes no arguments; returns `{ resume, resumeLoading, loadResume, handleResumeUpload, handleResumeRemove }`.
 - **Handlers & API Interactions**:
-  - `loadResume()`: Calls `GET /api/resume`. Maps `{ filename, name, size, uploadedAt }` into `{ name, size, uploadedAt }`. Treats `HTTP 404` as `resume = null` without logging an error.
-  - `handleResumeUpload(event)`: Validates client-side that `file.name` ends with `.pdf` and `file.type` is in `['application/pdf', 'application/x-pdf', 'application/octet-stream', '']` before sending `FormData` (`file`) to `POST /api/resume/upload`. Always clears `event.target.value = ''` in `finally` so re-selecting the same filename fires `onChange`.
-  - `handleResumeRemove()`: Reads `resumeRef.current` via `useLatest`, sends `DELETE /api/resume/${encodeURIComponent(currentResume.name)}`, and clears `resume` to `null`.
-- **Cleanup & Limitations**: Guards post-`await` setters and `alert()` calls with `isMountedRef.current`. Does not currently implement a synchronous `useRef` lock or `lifecycleGenRef` counter (relies on `disabled={resumeLoading}` on file inputs/buttons).
+  - `loadResume({ force = false })`: Single-flight `GET /api/resume` guarded by `readEpochRef`, `AbortController` cleanup on unmount/remount, and a bounded single-slot trailing read (`<= 2` passes, preventing infinite loops). Maps `{ filename, name, size, uploadedAt }` into `{ name, size, uploadedAt }` and treats `HTTP 404` as `resume = null`.
+  - `handleResumeUpload(event)`: Acquires synchronous token-owned `mutationLockRef` (`type: 'uploading'`, driving `resumeLoading = true`), increments `readEpochRef` so older in-flight GETs cannot overwrite the result, validates `.pdf` + allowed PDF MIME types client-side, posts `FormData` (`file`) to `POST /api/resume/upload`, and clears `event.target.value = ''` in `finally`.
+  - `handleResumeRemove()`: Shares `mutationLockRef` (`type: 'removing'`, driving `resumeLoading = true`), reads `resumeRef.current` via `useLatest`, sends `DELETE /api/resume/${encodeURIComponent(currentResume.name)}`, and clears `resume` to `null` (preserving `resume` on failure).
+- **Concurrency & Lifecycle**: Uses `lifecycleGenRef` + token-owned `syncMutationLock`; if an obsolete-generation upload/delete completes while a newer generation is mounted, reconciles once via `loadResume({ force: true })`.
 
-#### 3. `useEmails()` ([frontend/hooks/useEmails.js](../frontend/hooks/useEmails.js) — 229 lines)
-- **Purpose**: Owns local mailbox state, folder badge counts, live search filtering, optimistic read/unread updates, star toggling, and narrow mailbox navigation helpers.
+#### 3. `useEmails()` ([frontend/hooks/useEmails.js](../frontend/hooks/useEmails.js))
+- **Purpose**: Owns local mailbox state, folder badge counts, live search filtering, single-flight mailbox loading, and field-isolated read/star mutations.
 - **Inputs / Outputs**: Takes no arguments; returns `{ activeFolder, selectedEmail, emails, searchQuery, setSearchQuery, filteredEmails, folderCounts, folders, loadEmails, toggleStar, toggleRead, handleEmailClick, clearSelectedEmail, selectFolder, resetToInbox }`.
 - **Derived State**:
   - `folderCounts`: Counts `inbox` (`folder === 'inbox'`), `starred` (`Boolean(e.starred)` across all folders), `sent` (`folder === 'sent'`), and `drafts` (`folder === 'drafts'`).
   - `folders`: Hydrates `MAIL_FOLDER_DEFINITIONS` from `navigation.js` with live `count` properties.
   - `filteredEmails`: Delegates to `filterEmailsByFolderAndQuery(emails, activeFolder, searchQuery)`.
 - **Handlers & API Interactions**:
-  - `loadEmails()`: Stable `useCallback(..., [])` calling `GET /api/emails?folder=all`. Passed as `refreshEmails` into `useCampaigns`, `useGmail`, and `useCompose`.
-  - `toggleStar(emailId, event?)`: Calls `event.stopPropagation()` if present, posts `POST /api/emails/${encodeURIComponent(emailId)}/star`, and updates matching items in both `emails` and `selectedEmail` via `matchesEmailIdentifier`.
-  - `toggleRead(emailId, explicitRead?)`: Reads `latestMailRef.current` via `useLatest`, **optimistically** updates `read` on `emails` and `selectedEmail`, posts `POST /api/emails/${encodeURIComponent(emailId)}/read` (with `{ read: explicitRead }` when boolean, else `{}`), and **rolls back** to `previousRead` if the request throws.
+  - `loadEmails()`: Stable single-flight `GET /api/emails?folder=all` runner with `AbortController` cleanup and **one coalesced trailing refresh slot** (`trailingLoadRequestedRef`, capped at 2 passes). Preserves in-flight optimistic/just-settled `read` and `starred` field values across older server snapshots, synchronizes `selectedEmail` with its canonical updated record, and prunes settled tracking entries so memory stays bounded.
+  - `toggleStar(emailId, event?)` & `toggleRead(emailId, explicitRead?)`: Use per-email, per-field synchronous token locks (`pendingStarOpsRef`, `pendingReadOpsRef`) and monotonic field revisions (`starFieldRevRef`, `readFieldRevRef`). Blocks duplicate same-field clicks on the same email while allowing concurrent `read` + `star` on the same email and independent actions on different emails; patches **only** the owned field (`starred` or `read`) and rolls back a failed `toggleRead` **only** if its revision was not superseded.
   - `handleEmailClick(email)`: Selects `{ ...email, read: true }` immediately and triggers `toggleRead(email.id ?? email.gmail_id, true)` when `!email.read`.
-- **Cleanup & Limitations**: Uses `isMountedRef.current` on async responses. Rapid overlapping `toggleRead` calls on the same message are not serialized by a per-message lock.
 
-#### 4. `useGmail(options)` ([frontend/hooks/useGmail.js](../frontend/hooks/useGmail.js) — 128 lines)
-- **Purpose**: Manages Gmail OAuth connection status, OAuth consent initiation, and manual inbox/sent message synchronization.
-- **Inputs**: `{ refreshEmails, navigateToUrl = (url) => { window.location.href = url; } }` (both tracked via `useLatest`).
+#### 4. `useGmail(options)` ([frontend/hooks/useGmail.js](../frontend/hooks/useGmail.js))
+- **Purpose**: Manages Gmail OAuth connection status, locked OAuth consent initiation/popup monitoring, and single-flight manual inbox/sent message synchronization.
+- **Inputs**: `{ refreshEmails, navigateToUrl, openPopup, popupPollMs = 500 }`.
 - **Outputs**: `{ gmailConnected, gmailEmail, syncing, checkGmailStatus, connectGmail, syncEmails }`.
 - **Handlers & API Interactions**:
-  - `checkGmailStatus()`: `GET /api/gmail/status` → updates `gmailConnected` and `gmailEmail`.
-  - `connectGmail()`: `GET /api/gmail/auth` → navigates browser to `data.auth_url` via `navigateRef.current`, or displays setup guidance via `alert()` if `client_secret.json` is missing.
-  - `syncEmails()`: Sets `syncing = true`, calls `POST /api/emails/sync`, alerts `Synced N emails (X inbox, Y sent)`, and awaits `refreshEmailsRef.current()`.
-- **Cleanup & Limitations**: Guards post-`await` setters/alerts with `isMountedRef.current`; relies on `disabled={syncing}` rather than a synchronous ref lock.
+  - `checkGmailStatus({ force = false })`: Single-flight, epoch-guarded `GET /api/gmail/status` with one trailing refresh slot.
+  - `connectGmail()`: Guarded by synchronous `connectLockRef` (preventing duplicate `GET /api/gmail/auth` calls and duplicate popups); verifies `isActiveGeneration(opGen)` before opening a popup or calling `navigateToUrl`, and releases `connectLockRef` across popup `gmail_connected`, `gmail_oauth_error` (`access_denied`), manual popup closure, blocked-popup fallback, and API errors while preserving exact `event.origin` and `event.source` validation.
+  - `syncEmails()`: Guarded by token-owned `syncLockRef` (`syncing = true`), calls `POST /api/emails/sync`, alerts `Synced N emails (X inbox, Y sent)`, and awaits `refreshEmailsRef.current()` only in the active generation (reconciling obsolete completions via read-only `checkGmailStatus({ force: true })` + `refreshEmails()`, never re-issuing `POST /api/emails/sync` or auto-retrying `HTTP 429`).
 
-#### 5. `useCompose(options)` ([frontend/hooks/useCompose.js](../frontend/hooks/useCompose.js) — 177 lines)
-- **Purpose**: Owns the floating one-off email compose modal (`New Message`), multi-file attachment list, and `multipart/form-data` submission.
+#### 5. `useCompose(options)` ([frontend/hooks/useCompose.js](../frontend/hooks/useCompose.js))
+- **Purpose**: Owns the floating one-off email compose modal (`New Message`), multi-file attachment list, synchronous draft revision tracking, and locked `multipart/form-data` submission.
 - **Inputs**: `{ refreshEmails }` (tracked via `useLatest`).
 - **Outputs**: `{ isComposeOpen, composeMinimized, composeTo, setComposeTo, composeSubject, setComposeSubject, composeBody, setComposeBody, composeAttachments, sending, fileInputRef, openCompose, closeCompose, toggleComposeMinimized, handleAttachmentClick, handleFileChange, removeAttachment, handleSendEmail }`.
 - **Handlers & API Interactions**:
-  - `handleSendEmail()`: Reads `{ composeTo, composeSubject, composeBody, composeAttachments }` from `formSnapshotRef.current`. Alerts `'Please fill in all fields'` if any of `to`/`subject`/`body` is empty. Builds a `FormData` payload (`to`, `subject`, `body`, and each attachment appended under `files`) and calls `POST /api/email/send`. On success, alerts `'Email sent successfully!'`, closes the modal, clears fields/attachments, and invokes `refreshEmailsRef.current()`.
-- **Cleanup & Limitations**: Uses `isMountedRef.current` for post-`await` state updates; double-submit protection currently relies on `disabled={sending}` on the Send button (`useCompose.js:110`).
+  - `setComposeTo`, `setComposeSubject`, `setComposeBody`, `handleFileChange`, `removeAttachment`, and `openCompose` update `draftSnapshotRef` and increment `draftRevisionRef` **synchronously** so even same-tick input edits before a React re-render are reflected in `handleSendEmail()`.
+  - `handleSendEmail()`: Acquires token-owned `sendLockRef` synchronously before `await apiRequest('/email/send', ...)`, capturing `opGen = lifecycleGenRef.current` and `submittedRevision = draftRevisionRef.current`. On success in the active generation, alerts `'Email sent successfully!'`, awaits `refreshEmailsRef.current()`, and closes/clears the modal **only if `draftRevisionRef.current === submittedRevision`** (preserving any newer draft edits made while sending). Never auto-retries network or ambiguous failures, and notes that frontend locking does not guarantee backend exactly-once SMTP delivery.
 
 #### 6. `useCampaigns(options)` ([frontend/hooks/useCampaigns.js](../frontend/hooks/useCampaigns.js) — 616 lines)
 - **Purpose**: Owns the campaign list, detail selection, single-flight refresh controller, passive 5-second status polling, automatic Sent-folder sync detection, synchronous single-flight mutation locking, and StrictMode-safe lifecycle generation tracking.
@@ -340,8 +338,10 @@ Every HTTP call in the frontend routes through `apiRequest(endpoint, options)` i
 Verified against [backend/security.py](../backend/security.py) (`_enforce_local_api_security`, `get_session_token`):
 
 1. **Host & Origin Protection**: Flask validates `Host` against `ALLOWED_HOSTS` (`localhost`, `localhost:5001`, `127.0.0.1`, `127.0.0.1:5001`) to block DNS-rebinding attacks, and validates `Origin` (or `Referer` fallback) against `ALLOWED_ORIGINS` (`localhost`/`127.0.0.1` on ports `3000`, `3001`, `5173`) on `GET /api/session` and all state-changing methods (`POST`, `PUT`, `PATCH`, `DELETE`).
-2. **CSRF Token Acquisition & Caching**: On the first state-changing call, `apiRequest()` calls `ensureSessionToken()`, which caches a singleton `sessionTokenPromise` calling `GET /api/session` (`_skipCsrf: true`) and attaches the returned token in the `X-MailCo-Token` request header (`CSRF_HEADER`). If token acquisition returns `null`, `sessionTokenPromise` clears itself so later calls retry cleanly.
-3. **Automatic `403` Token-Rotation Recovery**: Because Flask generates `SESSION_CSRF_TOKEN = secrets.token_urlsafe(32)` in memory on startup, restarting Flask invalidates any token cached by an open browser tab. When a state-changing request receives `HTTP 403` and `_csrfRetried` is falsy, `apiRequest()` calls `ensureSessionToken(true)` to fetch the rotated token and retries the original request **at most once** (`_csrfRetried: true`).
+2. **CSRF Token Acquisition, Generation Tracking & Coalesced Refresh**:
+   - On the first state-changing call, `apiRequest()` calls `resolveSessionTokenEntry()` / `ensureSessionToken()`, which caches `{ cachedCsrfToken, cachedCsrfGeneration }` and coalesces concurrent fetches via `inflightSessionPromise` (`GET /api/session` with `_skipCsrf: true`, intentionally omitting any caller `AbortSignal` so one unmounting component never cancels a shared bootstrap).
+3. **Automatic `403` Token-Rotation Recovery & Abort Guard**:
+   - Restarting Flask rotates `SESSION_CSRF_TOKEN` in memory. When a state-changing request receives `HTTP 403` with a CSRF rejection payload (distinguished from non-CSRF `403`s like `Untrusted request origin`) and `_csrfRetried` is falsy, `apiRequest()` checks `signal?.aborted`, compares the request's `_staleTokenGen` against `cachedCsrfGeneration` (reusing an already-rotated newer token immediately if another concurrent request already refreshed `/api/session`, or coalescing onto one `inflightSessionPromise`), and retries **at most once** (`_csrfRetried: true`). `HTTP 429` (`Retry-After` surfaced via `error.retryAfterSeconds`) and ambiguous network failures are **never** auto-retried. `api.js` also exports `isAbortError(error)` so cancelled `GET` reads fail silently.
 
 ```mermaid
 sequenceDiagram
@@ -621,8 +621,8 @@ To prevent architectural drift or false assumptions:
    - `POST /api/campaigns/:id/send` executes `execute_campaign_send()` synchronously inside the HTTP request (including 4–8s inter-recipient sleeps) while `useCampaigns` holds `actionLockRef` (`type: 'sending'`). Consequently, clicking `Stop Sending` from the **same** browser tab is blocked until that HTTP request returns (`Stop Sending` works for background-scheduled sends in `'sending'` state or from a second browser tab). Deferred to Phase 2 background send execution.
 2. **Frontend Lock Is Not Backend Idempotency**:
    - `actionLockRef` prevents same-tab double-clicks and overlapping mutations in React; multi-tab or multi-client safety depends on backend `STORAGE_LOCK`, `claimToken`, `409 Conflict` status checks, and immutable `'sent'` recipient logs.
-3. **Sibling Hook Lifecycle & Synchronous Lock Parity**:
-   - `useResume`, `useEmails`, `useGmail`, and `useCompose` use boolean `isMountedRef` guards and UI `disabled` attributes rather than `useCampaigns`'s monotonic `lifecycleGenRef` and synchronous `actionLockRef`.
+3. **Sibling Hook & Page Lifecycle / Lock Parity *(Resolved in Phase 1, Step 1.4)***:
+   - `useCompose`, `useResume`, `useGmail`, `useEmails`, `CampaignCreationPage`, `TemplatePage`, and `AnalyticsPage` now enforce monotonic `lifecycleGenRef` generation guards, token-owned synchronous `useRef` mutation locks, draft revision tracking (`useCompose`, `TemplatePage`, `CampaignCreationPage`), single-flight + bounded trailing refreshes (`useEmails`, `useResume`, `useGmail`), field-isolated optimistic rollback (`useEmails`), and non-fabricated `'—'` unavailable KPI indicators (`AnalyticsPage`).
 4. **Local File & Sync Scaling Limits**:
    - All campaigns and synced emails reside in single local JSON files (`campaigns.json`, `emails.json`) rewritten atomically via `os.replace()` under `STORAGE_LOCK`.
    - Upload payloads are capped at `16 MB` (`backend/security.py:97` / `MAX_CONTENT_LENGTH`).

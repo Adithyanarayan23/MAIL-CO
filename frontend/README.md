@@ -49,8 +49,8 @@ Run from the repository root:
 ```bash
 npm run dev          # Vite dev server on http://localhost:3000 (proxies /api -> :5001)
 npm run build        # Production bundle into dist/
-npm run test:hooks   # 27 mounted jsdom hook tests (hooks_checkpoint1 & hooks_checkpoint2)
-npm run test:app     # 4 mounted jsdom MailCo coordinator integration tests (app_integration.test.jsx)
+npm run test:hooks   # 44 mounted jsdom hook & page lifecycle/concurrency tests (checkpoint1, checkpoint2 & step1_4)
+npm run test:app     # 5 mounted jsdom MailCo coordinator integration tests (app_integration.test.jsx)
 
 node tests/frontend/test_api_service.mjs
 node tests/frontend/test_recipients_and_email_utils.mjs

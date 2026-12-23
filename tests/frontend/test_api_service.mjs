@@ -297,4 +297,179 @@ assert.equal(rateLimitFetchCalls, 1, '429 response must never be auto-retried');
 assert.equal(rateLimitSessionCalls, 0, '429 response must not trigger 403 CSRF token rotation');
 console.log('PASS [5. 429 Rate Limit Handling]: Retry-After surfaced cleanly with zero auto-retries');
 
+// Scenario H (Step 1.4 D-08): Concurrent 403 CSRF rotation coalesces onto ONE /api/session refresh,
+// reuses an already-rotated newer token without re-fetching, checks AbortSignal before retry,
+// does NOT retry non-CSRF 403s ("Untrusted request origin"), and never lets one caller's AbortSignal
+// cancel a shared /api/session bootstrap request.
+let activeServerCsrf = 'csrf-gen-3';
+let d08SessionCalls = 0;
+let releaseSessionRefresh;
+const sessionGate = new Promise((resolve) => {
+  releaseSessionRefresh = resolve;
+});
+
+globalThis.fetch = async (url, opts = {}) => {
+  if (url === '/api/session') {
+    assert.equal(
+      opts.signal,
+      undefined,
+      'Shared /api/session request must never inherit an individual caller AbortSignal'
+    );
+    d08SessionCalls += 1;
+    await sessionGate;
+    return {
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      headers: { get: () => 'application/json' },
+      text: async () => JSON.stringify({ token: activeServerCsrf }),
+    };
+  }
+  const usedTok = opts.headers[CSRF_HEADER];
+  if (usedTok !== activeServerCsrf) {
+    return {
+      ok: false,
+      status: 403,
+      statusText: 'Forbidden',
+      headers: { get: () => 'application/json' },
+      text: async () => JSON.stringify({ error: 'Missing or invalid CSRF token' }),
+    };
+  }
+  return {
+    ok: true,
+    status: 200,
+    statusText: 'OK',
+    headers: { get: () => 'application/json' },
+    text: async () => JSON.stringify({ ok: true, token: usedTok, endpoint: url }),
+  };
+};
+
+const concurrentP1 = apiRequest('/template', { method: 'POST', body: { content: 'A' } });
+const concurrentP2 = apiRequest('/campaigns', { method: 'POST', body: { name: 'B' } });
+// Both mutations fail with 403 using stale 'csrf-tok-2' and request a forced token refresh simultaneously
+await new Promise((r) => setTimeout(r, 15));
+releaseSessionRefresh();
+const [concRes1, concRes2] = await Promise.all([concurrentP1, concurrentP2]);
+assert.equal(concRes1.token, 'csrf-gen-3');
+assert.equal(concRes2.token, 'csrf-gen-3');
+assert.equal(
+  d08SessionCalls,
+  1,
+  `Concurrent 403 CSRF refreshes must coalesce into 1 /api/session request, got ${d08SessionCalls}`
+);
+
+// Delayed 403 whose request used an ALREADY-SUPERSEDED token generation ('csrf-tok-2' / gen 1)
+// after cache rotated to 'csrf-gen-3' (gen 2) MUST reuse 'csrf-gen-3' without another /api/session GET!
+let delayedStaleCalls = 0;
+let delayedFirstGateRelease;
+const delayedFirstGate = new Promise((resolve) => {
+  delayedFirstGateRelease = resolve;
+});
+// Reset server to gen-3 first, capture one request in flight before rotating server to gen-4
+activeServerCsrf = 'csrf-gen-3';
+globalThis.fetch = async (url, opts = {}) => {
+  if (url === '/api/session') {
+    d08SessionCalls += 1;
+    return {
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      headers: { get: () => 'application/json' },
+      text: async () => JSON.stringify({ token: activeServerCsrf }),
+    };
+  }
+  const tok = opts.headers[CSRF_HEADER];
+  if (url === '/api/delayed-stale' && tok === 'csrf-gen-3') {
+    delayedStaleCalls += 1;
+    await delayedFirstGate;
+  }
+  if (tok !== activeServerCsrf) {
+    return {
+      ok: false,
+      status: 403,
+      statusText: 'Forbidden',
+      headers: { get: () => 'application/json' },
+      text: async () => JSON.stringify({ error: 'Missing or invalid CSRF token' }),
+    };
+  }
+  return {
+    ok: true,
+    status: 200,
+    statusText: 'OK',
+    headers: { get: () => 'application/json' },
+    text: async () => JSON.stringify({ ok: true, token: tok }),
+  };
+};
+
+// Start delayed request while cached token is 'csrf-gen-3'
+const delayedPromise = apiRequest('/delayed-stale', { method: 'POST', body: { a: 1 } });
+await new Promise((r) => setTimeout(r, 10));
+// Rotate server token to 'csrf-gen-4' and let a fast sibling request trigger the single /api/session rotation
+activeServerCsrf = 'csrf-gen-4';
+const fastRotated = await apiRequest('/fast-rotate', { method: 'POST', body: { b: 2 } });
+assert.equal(fastRotated.token, 'csrf-gen-4');
+const sessionCallsAfterFastRotate = d08SessionCalls;
+assert.equal(sessionCallsAfterFastRotate, 2);
+
+// Now release the delayed request's 403: it sees cached generation > its stale generation and reuses 'csrf-gen-4' with ZERO extra /api/session fetches!
+delayedFirstGateRelease();
+const delayedResolved = await delayedPromise;
+assert.equal(delayedResolved.token, 'csrf-gen-4');
+assert.equal(delayedStaleCalls, 1);
+assert.equal(
+  d08SessionCalls,
+  sessionCallsAfterFastRotate,
+  'Delayed 403 from an older token generation must reuse the already-refreshed token without refetching /api/session'
+);
+
+// Non-CSRF 403 (e.g., Untrusted request origin) must NOT trigger a /api/session refresh or retry
+let nonCsrfPostCalls = 0;
+const expectedSessionCallsBeforeNonCsrf = d08SessionCalls;
+globalThis.fetch = async (url) => {
+  if (url === '/api/session') {
+    d08SessionCalls += 1;
+    throw new Error('Should not refresh /api/session on non-CSRF 403');
+  }
+  nonCsrfPostCalls += 1;
+  return {
+    ok: false,
+    status: 403,
+    statusText: 'Forbidden',
+    headers: { get: () => 'application/json' },
+    text: async () => JSON.stringify({ error: 'Untrusted request origin' }),
+  };
+};
+await assert.rejects(
+  () => apiRequest('/template', { method: 'POST', body: { content: 'X' } }),
+  (err) => err.status === 403 && err.message === 'Untrusted request origin'
+);
+assert.equal(nonCsrfPostCalls, 1, 'Non-CSRF 403 must not retry');
+assert.equal(d08SessionCalls, expectedSessionCallsBeforeNonCsrf, 'Non-CSRF 403 must not refetch /api/session');
+
+// Aborted request check: isAbortError exported and aborted signal prevents retry on 403
+assert.equal(typeof apiModule.isAbortError, 'function', 'Expected isAbortError export from api.js');
+const abortErr = Object.assign(new Error('Aborted'), { name: 'AbortError' });
+assert.equal(apiModule.isAbortError(abortErr), true);
+assert.equal(apiModule.isAbortError(new Error('Other')), false);
+
+const abortCtrl = new AbortController();
+let abortedPostAttempts = 0;
+globalThis.fetch = async () => {
+  abortedPostAttempts += 1;
+  abortCtrl.abort();
+  return {
+    ok: false,
+    status: 403,
+    statusText: 'Forbidden',
+    headers: { get: () => 'application/json' },
+    text: async () => JSON.stringify({ error: 'Missing or invalid CSRF token' }),
+  };
+};
+await assert.rejects(
+  () => apiRequest('/template', { method: 'POST', body: { content: 'Z' }, signal: abortCtrl.signal }),
+  (err) => apiModule.isAbortError(err)
+);
+assert.equal(abortedPostAttempts, 1, 'Aborted request must check signal and never retry on 403');
+console.log('PASS [6. Coalesced CSRF Refresh & Abort Safety]: Concurrent 403s coalesced, delayed stale 403 reused newer token, non-CSRF 403 unretried, abort guard verified');
+
 console.log('\nALL FRONTEND API SERVICE REGRESSION TESTS PASSED!');

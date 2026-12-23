@@ -11,7 +11,7 @@ Encapsulates framework-agnostic client-to-backend HTTP transport (`api.js`) and 
 
 | File | Lines | Exports | Responsibilities |
 | :--- | ---: | :--- | :--- |
-| `api.js` | 148 | `API_BASE_URL`, `CSRF_HEADER`, `STATE_CHANGING_METHODS`, `ensureSessionToken`, `apiRequest` | Sole `fetch()` wrapper in the frontend. Acquires and caches the per-process `X-MailCo-Token` from `GET /api/session`, attaches it to `POST`/`PUT`/`PATCH`/`DELETE` requests, retries once on `HTTP 403` token rotation (`_csrfRetried`), auto-serializes plain JSON objects while preserving `FormData`/`Blob`/`URLSearchParams`, and normalizes JSON/plain-text/HTML `502` errors. |
+| `api.js` | 280 | `API_BASE_URL`, `CSRF_HEADER`, `STATE_CHANGING_METHODS`, `isAbortError`, `ensureSessionToken`, `apiRequest` | Sole `fetch()` wrapper in the frontend. Acquires, generation-tracks (`cachedCsrfGeneration`), and coalesces (`inflightSessionPromise`) the per-process `X-MailCo-Token` from `GET /api/session` (never inheriting an individual caller's `AbortSignal`), reuses already-rotated tokens on delayed `403`s, retries once only on CSRF `403` rejections when not aborted, surfaces `HTTP 429` `Retry-After` without auto-retrying, and normalizes JSON/plain-text/HTML `502` errors. |
 | `campaignRefresh.js` | 232 | `createCampaignRefreshController`, `executeCancelCampaignAction` | Coordinates single-flight `GET /api/campaigns` polling, discards stale pre-mutation responses via monotonic `epoch` invalidation, detaches obsolete component lifecycles via `runnerId` / `resetLifecycle()`, coalesces forced post-mutation refreshes (`queuedRequest`), and runs backend-confirmed scheduled cancellation or cooperative send stopping (`cancelRequested`) with `404`/`409` handling. |
 
 ## 3. Dependency Boundaries
