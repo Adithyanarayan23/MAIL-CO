@@ -33,6 +33,11 @@ class _StorageReentrantLock:
             raise RuntimeError(
                 "Lock ordering violation: STORAGE_LOCK cannot be acquired while CREDENTIALS_LOCK is held"
             )
+        db_tx_check = _DB_TRANSACTION_ACTIVE_ON_CURRENT_THREAD
+        if db_tx_check is not None and not self._is_owned() and db_tx_check():
+            raise RuntimeError(
+                "Lock ordering violation: STORAGE_LOCK cannot be newly acquired inside an active SQLite transaction"
+            )
 
     def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
         self._assert_disjoint_from_credentials_lock()
@@ -54,8 +59,10 @@ class _StorageReentrantLock:
         return bool(checker()) if callable(checker) else False
 
 
-# Hook registered by backend.gmail_service so bidirectional lock-ordering checks avoid circular imports.
+# Hooks registered by backend.gmail_service and backend.db so bidirectional lock-ordering
+# checks avoid circular imports.
 _CREDENTIALS_LOCK_OWNED_BY_CURRENT_THREAD: Any = None
+_DB_TRANSACTION_ACTIVE_ON_CURRENT_THREAD: Any = None
 
 # Shared reentrant lock protecting local JSON read-modify-write operations (campaigns & emails).
 # RLock (rather than Lock) is required because transactional endpoints acquire STORAGE_LOCK
@@ -67,6 +74,12 @@ def register_credentials_lock_owner_checker(checker: Any) -> None:
     """Register a thread-local predicate reporting whether the current thread holds CREDENTIALS_LOCK."""
     global _CREDENTIALS_LOCK_OWNED_BY_CURRENT_THREAD
     _CREDENTIALS_LOCK_OWNED_BY_CURRENT_THREAD = checker
+
+
+def register_db_transaction_active_checker(checker: Any) -> None:
+    """Register a thread-local predicate reporting whether the current thread is in a SQLite transaction."""
+    global _DB_TRANSACTION_ACTIVE_ON_CURRENT_THREAD
+    _DB_TRANSACTION_ACTIVE_ON_CURRENT_THREAD = checker
 
 # Distinctive prefix/suffix for all temporary files created by the shared atomic writer.
 MAILCO_TEMP_PREFIX = ".mailco-tmp-"

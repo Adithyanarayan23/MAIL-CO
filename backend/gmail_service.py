@@ -18,10 +18,15 @@ from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 
 from backend import config
+from backend.db import (
+    is_db_transaction_active_on_current_thread,
+    register_db_credentials_lock_checker,
+)
 from backend.storage import (
     STORAGE_LOCK,
     atomic_write_text,
     register_credentials_lock_owner_checker,
+    register_db_transaction_active_checker,
 )
 
 logger = logging.getLogger(__name__)
@@ -64,6 +69,8 @@ def _is_credentials_lock_owned_by_current_thread() -> bool:
 
 
 register_credentials_lock_owner_checker(_is_credentials_lock_owned_by_current_thread)
+register_db_credentials_lock_checker(_is_credentials_lock_owned_by_current_thread)
+register_db_transaction_active_checker(is_db_transaction_active_on_current_thread)
 
 
 class _BoundedTimeoutRequest(Request):
@@ -137,11 +144,15 @@ def classify_oauth_exception(exc: BaseException) -> str:
 
 @contextlib.contextmanager
 def acquire_credentials_lock(timeout: float | None = None) -> Iterator[None]:
-    """Acquire CREDENTIALS_LOCK with a bounded timeout while enforcing bidirectional STORAGE_LOCK disjointness."""
+    """Acquire CREDENTIALS_LOCK with a bounded timeout while enforcing bidirectional STORAGE_LOCK and SQLite disjointness."""
     is_storage_owned = getattr(STORAGE_LOCK, "_is_owned", None)
     if callable(is_storage_owned) and is_storage_owned():
         raise LockOrderingError(
             "Lock ordering violation: CREDENTIALS_LOCK cannot be acquired while STORAGE_LOCK is held"
+        )
+    if is_db_transaction_active_on_current_thread():
+        raise LockOrderingError(
+            "Lock ordering violation: CREDENTIALS_LOCK cannot be acquired inside an active SQLite transaction"
         )
     if _is_credentials_lock_owned_by_current_thread():
         raise LockOrderingError("CREDENTIALS_LOCK is non-reentrant and already held by this thread")

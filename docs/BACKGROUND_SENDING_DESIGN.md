@@ -70,7 +70,7 @@ flowchart LR
 | :--- | :--- | :--- | :--- |
 | **Effort & Dependencies** | Low initial diff, but throwaway work before Phase 3–5. | **Moderate, zero new pip packages** (Python stdlib `sqlite3`). | High (external server, driver, migrations). |
 | **Crash Recovery** | Single-file `os.replace`; `campaigns.json` + `emails.json` cannot commit atomically together. | **ACID WAL recovery** across `campaigns`, `campaign_recipients`, and `emails` in one commit. | Full ACID MVCC, heavy operational footprint. |
-| **Transactional Claiming** | Rewrites entire JSON (`2 × N` full-file writes/campaign); single-process `RLock` only. | **Row-level `BEGIN IMMEDIATE`** updates in microseconds; cross-thread & cross-process safe (`busy_timeout=5000`). | Row locks (`FOR UPDATE SKIP LOCKED`), overkill locally. |
+| **Transactional Claiming** | Rewrites entire JSON (`2 × N` full-file writes/campaign); single-process `RLock` only. | **Database-level single-writer `BEGIN IMMEDIATE`** B-tree page updates in microseconds (not row-level write locks; WAL readers stay unblocked, `busy_timeout=5000`). | Row locks (`FOR UPDATE SKIP LOCKED`), overkill locally. |
 | **Future AI / Outreach / RAG Fit** | Poor (O(N) full-file scans, no foreign keys). | **Strong** (relational joins for Outreach Tracker, Gmail thread matching, agent runs, FTS5/RAG metadata). | Strong for cloud SaaS, poor for zero-setup local desktop. |
 
 ---
@@ -117,7 +117,7 @@ stateDiagram-v2
 
 ### Why At-Most-Once Automatic Sending Replaces "Exactly-Once"
 Because `smtplib.SMTP_SSL.sendmail()` and SQLite `COMMIT` cannot participate in a distributed two-phase commit, a power loss or `SIGKILL` occurring in the milliseconds *after* Gmail accepts `DATA` (`250 OK`) and *before* SQLite commits `status = 'sent'` leaves delivery unconfirmed:
-1. **Pre-Claim**: Before calling `send_email_smtp()`, the worker commits `status = 'in_flight'`, `claimed_at = now_utc`, `attempt_count = attempt_count + 1` for that single recipient row (`WHERE status IN ('pending', 'failed')`).
+1. **Pre-Claim**: Before calling `send_email_smtp()`, the worker commits `status = 'in_flight'`, `claimed_at = now_utc`, `attempt_count = attempt_count + 1` for that single recipient row (`WHERE is_listed_recipient = 1 AND is_valid_email = 1 AND status IN ('pending', 'failed')`). Invalid legacy recipient entries (`is_valid_email = 0`) are enforced at the SQLite `CHECK` level to stay in `('pending', 'failed')` and can never enter `in_flight` or bypass validation via manual `Allow Resend`.
 2. **Definite Failure vs. Uncertain Outcome**:
    - Template render errors, missing attachment files, DNS/TCP connect errors, `SMTPAuthenticationError` (`535` — which also aborts remaining recipients immediately to avoid Gmail account lockouts), and `SMTPRecipientsRefused` / `SMTPSenderRefused` commit **`in_flight -> failed`**.
    - An unexpected `SMTPServerDisconnected` / socket timeout *after* `login()` inside `sendmail()`, or a backend crash leaving a row in `in_flight` at next startup, commits **`in_flight -> uncertain`**.

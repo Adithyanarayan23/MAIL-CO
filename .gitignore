@@ -22,6 +22,12 @@ credentials.json
 # Local Data Stores (Don't commit user data)
 campaigns.json
 emails.json
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+backups/
+.mailco-db-backup-*.tmp
 sent_log.csv
 scheduler.lock
 .mailco-tmp-*.tmp

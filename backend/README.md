@@ -18,7 +18,9 @@ Importing `backend` or calling `create_app()` (`backend/__init__.py`) has zero t
 | `__init__.py` | 48 | `create_app`, `PROJECT_ROOT` | Builds the `Flask("app")` instance (`16 MB` upload cap), configures `CORS` on `/api/*`, ensures runtime folders exist, and registers all 9 blueprints. |
 | `config.py` | 189 | `_get_smtp_credentials`, `_get_misfire_grace_seconds`, path/throttle/OAuth constants | Loads `.env`, resolves live SMTP credentials and misfire grace windows while honoring test `monkeypatch` overrides, and defines file paths and header aliases. |
 | `security.py` | 97 | `bp`, `ALLOWED_ORIGINS`, `ALLOWED_HOSTS`, `SESSION_CSRF_TOKEN`, `_enforce_local_api_security`, `get_session_token` | Enforces DNS-rebinding `Host` checks, `Origin`/`Referer` validation, constant-time `X-MailCo-Token` CSRF checks, `GET /api/session`, and JSON `413` errors. |
-| `storage.py` | 82 | `STORAGE_LOCK`, `load_campaigns`, `save_campaigns`, `load_emails`, `save_emails` | Reentrant thread lock (`RLock`) and crash-safe sibling `mkstemp` + `os.fsync` + `os.replace` JSON persistence for `campaigns.json` and `emails.json`. |
+| `storage.py` | 361 | `STORAGE_LOCK`, `atomic_write_bytes`, `atomic_write_text`, `cleanup_stale_temp_files`, `load_campaigns`, `save_campaigns`, `load_emails`, `save_emails` | Reentrant thread lock (`RLock`) with bidirectional lock-ordering checks against `CREDENTIALS_LOCK` and active SQLite transactions, plus crash-safe atomic JSON persistence (active throughout Step 2.1). |
+| `db_schema.py` | 730 | `MAILCO_APPLICATION_ID`, `CURRENT_SCHEMA_VERSION`, `MigrationSpec`, `SCHEMA_MIGRATIONS`, `utc_now_canonical`, `validate_canonical_utc_timestamp`, `build_recipient_identity`, `inspect_schema_integrity_problems` | Step 2.1 SQLite `v1` `STRICT` DDL registry (6 tables, 9 triggers, 14 indexes), LF-normalized SHA-256 checksums, calendar UTC validator, and structural schema verifier. |
+| `db.py` | 815 | `initialize_database`, `open_connection`, `read_transaction`, `write_transaction`, `allocate_next_campaign_id`, `compute_campaign_recipient_stats`, `backup_database`, `resolve_database_path` | Step 2.1 SQLite WAL foundation (`SQLite >= 3.37.0`), read-only pre-classification, atomic per-statement migrations, explicit Windows-safe connection cleanup, and online backup (not called on app startup until Step 2.2). |
 | `helpers.py` | 134 | `_utc_now`, `_format_utc_iso`, `_validate_timezone_identifier`, `_parse_aware_utc_timestamp`, `_sanitize_header_text`, `_is_valid_recipient_email` | Aware UTC timestamp parsing, `zoneinfo` traversal-safe validation, spreadsheet cell normalization, and SMTP CR/LF header sanitization. |
 | `mailer.py` | 52 | `send_email_smtp` | Sends plain-text outreach emails (with optional PDF attachment) over `smtplib.SMTP_SSL("smtp.gmail.com", 465)`. |
 | `templates_engine.py` | 80 | `_SANDBOXED_JINJA_ENV`, `_validate_template_source`, `extract_template_subject_pattern` | Configures `SandboxedEnvironment`, trial-renders templates on save with line-accurate syntax errors, and extracts Gmail search subject stems. |
@@ -38,5 +40,5 @@ Importing `backend` or calling `create_app()` (`backend/__init__.py`) has zero t
 
 ```bash
 python app.py                                      # Start local API + scheduler on 127.0.0.1:5001
-python -B -m pytest tests -q -p no:cacheprovider   # Run all 24 isolated backend tests
+python -B -m pytest tests -q -p no:cacheprovider   # Run all 182 isolated backend tests
 ```

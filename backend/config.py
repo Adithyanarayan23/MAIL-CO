@@ -112,6 +112,11 @@ def _get_misfire_grace_seconds() -> int:
 
 
 # Storage paths and scheduler interval constants
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT_PRODUCTION_DATABASE_FILE = os.path.abspath(os.path.join(PROJECT_ROOT, "mailco.db"))
+DATABASE_FILE = DEFAULT_PRODUCTION_DATABASE_FILE
+DB_BUSY_TIMEOUT_MS = 5000
+
 UPLOAD_FOLDER = "uploads"
 RESUME_FOLDER = "resumes"
 CAMPAIGNS_FILE = "campaigns.json"

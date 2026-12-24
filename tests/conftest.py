@@ -12,10 +12,12 @@ sys.path.insert(0, str(ROOT))
 
 import app as app_module  # noqa: E402
 from backend import config as backend_config  # noqa: E402
+from backend.db import register_db_path_access_guard  # noqa: E402
 
 TRUSTED_ORIGIN = "http://localhost:3000"
 
 PATCHED_PATHS = {
+    "DATABASE_FILE": "mailco.db",
     "CAMPAIGNS_FILE": "campaigns.json",
     "EMAILS_FILE": "emails.json",
     "UPLOAD_FOLDER": "uploads",
@@ -26,6 +28,19 @@ PATCHED_PATHS = {
     "CLIENT_SECRETS_FILE": "client_secret.json",
     "CREDENTIALS_FILE": "gmail_credentials.json",
 }
+
+_PROTECTED_PROD_DB_NORM = os.path.normcase(
+    os.path.realpath(backend_config.DEFAULT_PRODUCTION_DATABASE_FILE)
+)
+
+
+def _forbid_production_database_access(resolved_path: str) -> None:
+    """Fail immediately if any test attempts to open or touch the default production database."""
+    candidate_norm = os.path.normcase(os.path.realpath(resolved_path))
+    if candidate_norm == _PROTECTED_PROD_DB_NORM:
+        raise AssertionError(
+            f"Test attempted to access protected default production database path: {resolved_path}"
+        )
 
 
 def config_module():
@@ -69,11 +84,18 @@ def isolated_paths(tmp_path, monkeypatch):
         monkeypatch.setattr(backend_config, attr, str(tmp_path / filename))
     monkeypatch.setattr(backend_config, "TESTING", True)
     app_module.app.config["TESTING"] = True
+    register_db_path_access_guard(_forbid_production_database_access)
     sym("clear_pending_oauth_states")()
     sym("reset_rate_limiter")()
     yield tmp_path
+    register_db_path_access_guard(None)
     sym("clear_pending_oauth_states")()
     sym("reset_rate_limiter")()
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        prod_artifact = f"{backend_config.DEFAULT_PRODUCTION_DATABASE_FILE}{suffix}"
+        assert not os.path.exists(prod_artifact), (
+            f"Unexpected production database artifact created during test: {prod_artifact}"
+        )
 
 
 @pytest.fixture
